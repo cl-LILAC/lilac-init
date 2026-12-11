@@ -1,0 +1,7 @@
+build/
+*.fasl
+*.core
+*.o
+*.so
+*~
+.DS_Store

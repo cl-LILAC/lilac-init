@@ -1,0 +1,68 @@
+(in-package #:cl-init)
+
+(defclass log-record ()
+  ((timestamp :initarg :timestamp :reader log-record-timestamp
+              :initform (get-universal-time))
+   (level     :initarg :level     :reader log-record-level
+              :initform :info)
+   (subsystem :initarg :subsystem :reader log-record-subsystem
+              :initform :init)
+   (message   :initarg :message   :reader log-record-message
+              :initform "")
+   (data      :initarg :data      :reader log-record-data
+              :initform nil))
+  (:documentation "Structured supervisor log entry stored as a first-class CLOS object."))
+
+(defclass log-ring ()
+  ((capacity :initarg :capacity :reader log-ring-capacity :initform 1024)
+   (buffer   :accessor log-ring-buffer)
+   (head     :accessor log-ring-head :initform 0)
+   (count    :accessor log-ring-count :initform 0))
+  (:documentation "Fixed-capacity ring buffer so PID 1 logs never grow unboundedly."))
+
+(defmethod initialize-instance :after ((ring log-ring) &key)
+  (setf (log-ring-buffer ring)
+        (make-array (log-ring-capacity ring) :initial-element nil)))
+
+(defun make-log-ring (&key (capacity 1024))
+  (make-instance 'log-ring :capacity capacity))
+
+(defvar *log-ring* (make-log-ring :capacity 1024)
+  "Global bounded structured log ring for cl-init.")
+
+(defun record-log (level subsystem message &key data (ring *log-ring*))
+  "Append a structured LOG-RECORD to RING and return it."
+  (let* ((rec (make-instance 'log-record
+                             :level level
+                             :subsystem subsystem
+                             :message message
+                             :data data))
+         (cap (log-ring-capacity ring))
+         (idx (log-ring-head ring)))
+    (setf (aref (log-ring-buffer ring) idx) rec
+          (log-ring-head ring) (mod (1+ idx) cap)
+          (log-ring-count ring) (min cap (1+ (log-ring-count ring))))
+    rec))
+
+(defun recent-logs (&key (limit 50) subsystem (ring *log-ring*))
+  "Return up to LIMIT most-recent LOG-RECORD objects in chronological order."
+  (let* ((cap (log-ring-capacity ring))
+         (cnt (log-ring-count ring))
+         (start (mod (- (log-ring-head ring) cnt) cap))
+         (result '()))
+    (dotimes (i cnt)
+      (let ((rec (aref (log-ring-buffer ring) (mod (+ start i) cap))))
+        (when (and rec (or (null subsystem)
+                           (eq (log-record-subsystem rec) subsystem)))
+          (push rec result))))
+    (let ((ordered (nreverse result)))
+      (if (and limit (> (length ordered) limit))
+          (nthcdr (- (length ordered) limit) ordered)
+          ordered))))
+
+(defun log-record->plist (rec)
+  (list :timestamp (log-record-timestamp rec)
+        :level (log-record-level rec)
+        :subsystem (log-record-subsystem rec)
+        :message (log-record-message rec)
+        :data (log-record-data rec)))

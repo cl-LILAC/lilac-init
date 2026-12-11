@@ -1,0 +1,59 @@
+# cl-init Control Protocol (Draft v0)
+
+`cl-init` exposes a live, self-describing s-expression control protocol over a Unix domain socket:
+
+- **Default path:** `/run/cl-init/control.sock`
+- **Framing (v0):** One canonical s-expression per newline-delimited message (UTF-8), using standard Common Lisp reader syntax with `*read-eval*` strictly `NIL`. (Length-prefixed framing can be negotiated later if binary payloads are ever needed.)
+- **Design rule:** Pure data + opaque object handles + structured condition/restart descriptors. `cl-init` knows nothing about UI widgets or `lisp-de`.
+
+## Request Envelope
+
+```lisp
+(:id 1
+ :op :list-services
+ :args nil)
+```
+
+## Response Envelope
+
+Success:
+```lisp
+(:id 1
+ :ok t
+ :result ((:name :dbus-broker :state :running :pid 412 :dependencies nil)
+          (:name :lisp-de     :state :running :pid 508 :dependencies (:dbus-broker))))
+```
+
+Error / Condition:
+```lisp
+(:id 2
+ :ok nil
+ :error (:type :service-not-found
+         :message "No service named :NO-SUCH-SERVICE"
+         :restarts nil))
+```
+
+## Core Operations (v0)
+
+| Op | Args | Purpose |
+| :--- | :--- | :--- |
+| `:ping` | `nil` | Liveness check + protocol version + PID/uptime. |
+| `:list-services` | `nil` | Return summary plists for all registered services. |
+| `:inspect-object` | `(:kind :service :name <sym>)` | Return full structured slot snapshot of an OS object. |
+| `:start-service` | `(:name <sym>)` | Start a service (and its dependencies). |
+| `:stop-service` | `(:name <sym>)` | Gracefully stop a service and its cgroup. |
+| `:restart-service` | `(:name <sym>)` | Restart a service cleanly. |
+| `:recent-logs` | `(:limit 50 :subsystem nil)` | Return recent structured `log-record` snapshots. |
+| `:invoke-restart` | `(:fault-id <int> :restart <sym>)` | Resolve a pending interactive `service-fault` condition. |
+| `:subscribe-events` | `(:topics (:service :uevent :log))` | Stream async event envelopes on this connection. |
+| `:list-generations` | `nil` | List known desktop/system Lisp core generations and health status. |
+| `:rollback-generation` | `(:id <id>)` | Mark target generation active and restart the desktop session. |
+| `:system-power` | `(:action :reboot \| :poweroff \| :suspend)` | Trigger controlled system power transition. |
+
+## Async Event Envelope (Subscribed Clients)
+
+```lisp
+(:event :service-state-changed
+ :timestamp 3981234567
+ :data (:name :lisp-de :from :starting :to :running :pid 508))
+```
