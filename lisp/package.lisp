@@ -14,15 +14,22 @@
    #:record-log
    #:recent-logs
    #:log-record->plist
-   ;; Services & supervision
+   ;; Services & definitions
    #:service
    #:service-name
    #:service-command
    #:service-dependencies
    #:service-state
    #:service-pid
+   #:service-process
+   #:service-output-stream
    #:service-cgroup
    #:service-restart-policy
+   #:service-restart-count
+   #:service-max-restarts
+   #:service-backoff-seconds
+   #:service-next-restart-time
+   #:service-exit-status
    #:service-description
    #:service-last-fault
    #:*services*
@@ -44,8 +51,39 @@
    #:mark-failed
    #:disable-service
    #:handle-service-fault
+   ;; Supervisor (real process supervision + fault registry + events)
+   #:supervisor
+   #:*supervisor*
+   #:make-supervisor
+   #:supervisor-running-p
+   #:supervisor-shutdown-action
+   #:supervisor-socket-server
+   #:start-service
+   #:stop-service
+   #:restart-service
+   #:stop-all-services
+   #:poll-services
+   #:supervisor-step
+   #:run-supervisor
+   #:list-pending-faults
+   #:find-pending-fault
+   #:resolve-pending-fault
+   #:emit-event
    ;; Control protocol
    #:+protocol-version+
    #:handle-control-request
+   ;; Unix domain socket server & client
+   #:control-server
+   #:control-server-socket-path
+   #:control-client-conn
+   #:start-control-server
+   #:stop-control-server
+   #:poll-control-server
+   #:broadcast-control-event
+   #:connect-control-client
+   #:close-control-client
+   #:write-control-message
+   #:read-control-message
+   #:control-call
    ;; Entrypoint
    #:cl-init-main))

@@ -39,12 +39,13 @@ Error / Condition:
 | :--- | :--- | :--- |
 | `:ping` | `nil` | Liveness check + protocol version + PID/uptime. |
 | `:list-services` | `nil` | Return summary plists for all registered services. |
-| `:inspect-object` | `(:kind :service :name <sym>)` | Return full structured slot snapshot of an OS object. |
+| `:inspect-object` | `(:kind :service \| :fault :name <sym\|id>)` | Return full structured slot snapshot of an OS object or pending fault. |
 | `:start-service` | `(:name <sym>)` | Start a service (and its dependencies). |
 | `:stop-service` | `(:name <sym>)` | Gracefully stop a service and its cgroup. |
 | `:restart-service` | `(:name <sym>)` | Restart a service cleanly. |
+| `:list-faults` | `nil` | Return all pending interactive `service-fault` records awaiting operator restarts. |
 | `:recent-logs` | `(:limit 50 :subsystem nil)` | Return recent structured `log-record` snapshots. |
-| `:invoke-restart` | `(:fault-id <int> :restart <sym>)` | Resolve a pending interactive `service-fault` condition. |
+| `:invoke-restart` | `(:fault-id <int> :restart <sym>)` | Resolve a pending interactive `service-fault` condition (`:retry-service`, `:disable-service`, `:mark-failed`). |
 | `:subscribe-events` | `(:topics (:service :uevent :log))` | Stream async event envelopes on this connection. |
 | `:list-generations` | `nil` | List known desktop/system Lisp core generations and health status. |
 | `:rollback-generation` | `(:id <id>)` | Mark target generation active and restart the desktop session. |

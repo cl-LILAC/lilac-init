@@ -29,15 +29,22 @@
                      (service-error-message c)))))
 
 (defclass service ()
-  ((name           :initarg :name           :reader service-name)
-   (command        :initarg :command        :accessor service-command        :initform nil)
-   (dependencies   :initarg :dependencies   :accessor service-dependencies   :initform nil)
-   (state          :initarg :state          :accessor service-state          :initform :stopped)
-   (pid            :initarg :pid            :accessor service-pid            :initform nil)
-   (cgroup         :initarg :cgroup         :accessor service-cgroup         :initform nil)
-   (restart-policy :initarg :restart-policy :accessor service-restart-policy :initform :on-failure)
-   (description    :initarg :description    :accessor service-description    :initform "")
-   (last-fault     :initarg :last-fault     :accessor service-last-fault     :initform nil))
+  ((name              :initarg :name              :reader   service-name)
+   (command           :initarg :command           :accessor service-command           :initform nil)
+   (dependencies      :initarg :dependencies      :accessor service-dependencies      :initform nil)
+   (state             :initarg :state             :accessor service-state             :initform :stopped)
+   (pid               :initarg :pid               :accessor service-pid               :initform nil)
+   (process           :initarg :process           :accessor service-process           :initform nil)
+   (output-stream     :initarg :output-stream     :accessor service-output-stream     :initform nil)
+   (cgroup            :initarg :cgroup            :accessor service-cgroup            :initform nil)
+   (restart-policy    :initarg :restart-policy    :accessor service-restart-policy    :initform :on-failure)
+   (restart-count     :initarg :restart-count     :accessor service-restart-count     :initform 0)
+   (max-restarts      :initarg :max-restarts      :accessor service-max-restarts      :initform 5)
+   (backoff-seconds   :initarg :backoff-seconds   :accessor service-backoff-seconds   :initform 0.25)
+   (next-restart-time :initarg :next-restart-time :accessor service-next-restart-time :initform nil)
+   (exit-status       :initarg :exit-status       :accessor service-exit-status       :initform nil)
+   (description       :initarg :description       :accessor service-description       :initform "")
+   (last-fault        :initarg :last-fault        :accessor service-last-fault        :initform nil))
   (:documentation "First-class CLOS representation of a supervised OS service."))
 
 (defvar *services* (make-hash-table :test #'eq)
@@ -65,8 +72,12 @@
     (maphash (lambda (_k v) (declare (ignore _k)) (push v acc)) *services*)
     (sort acc #'string< :key (lambda (s) (symbol-name (service-name s))))))
 
-(defmacro define-service (name &key command dependencies (restart-policy :on-failure)
-                                 (description "") cgroup)
+(defmacro define-service (name &key command dependencies
+                                 (restart-policy :on-failure)
+                                 (max-restarts 5)
+                                 (backoff-seconds 0.25)
+                                 (description "")
+                                 cgroup)
   "Define and register a supervised CLOS SERVICE."
   `(register-service
     (make-instance 'service
@@ -74,6 +85,8 @@
                    :command ,command
                    :dependencies ',dependencies
                    :restart-policy ,restart-policy
+                   :max-restarts ,max-restarts
+                   :backoff-seconds ,backoff-seconds
                    :description ,description
                    :cgroup (or ,cgroup
                                (format nil "/sys/fs/cgroup/cl-init/~(~A~)" ',name)))))
@@ -86,6 +99,9 @@
         :pid (service-pid svc)
         :cgroup (service-cgroup svc)
         :restart-policy (service-restart-policy svc)
+        :restart-count (service-restart-count svc)
+        :max-restarts (service-max-restarts svc)
+        :exit-status (service-exit-status svc)
         :description (service-description svc)
         :last-fault (service-last-fault svc)))
 

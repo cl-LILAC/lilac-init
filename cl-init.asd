@@ -1,6 +1,7 @@
 (asdf:defsystem "cl-init"
   :description "Minimal Common Lisp PID 1 and system supervisor for Linux"
   :version "0.1.0"
+  :depends-on ("sb-posix" "sb-bsd-sockets")
   :serial t
   :components
   ((:module "lisp"
@@ -9,5 +10,7 @@
     ((:file "package")
      (:file "log")
      (:file "service")
+     (:file "supervisor")
      (:file "protocol")
+     (:file "socket")
      (:file "main")))))
