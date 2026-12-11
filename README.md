@@ -1,6 +1,8 @@
-# cl-init
+# lilac-init (`cl-init`)
 
-A minimal, unkillable Common Lisp (SBCL on amd64) **PID 1 and system supervisor** for Linux—the foundational init layer of the Linux-Based Lisp Machine (`cl-lblm`).
+> Part of the **[LILAC](https://github.com/cl-LILAC)** (*Lisp-Integrated Linux Architecture & Core*) project alongside [lilac-os](https://github.com/cl-LILAC/lilac-os) and [generix](https://github.com/cl-LILAC/generix).
+
+A minimal, unkillable Common Lisp (SBCL on amd64) **PID 1 and system supervisor** for Linux—the foundational init layer of LILAC.
 
 ## Architectural Role
 
