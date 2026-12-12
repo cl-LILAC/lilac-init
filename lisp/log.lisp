@@ -1,5 +1,19 @@
 (in-package #:cl-init)
 
+(defvar *boot-monotonic-seconds*
+  (/ (get-internal-real-time)
+     (float internal-time-units-per-second 1.0d0))
+  "Monotonic timestamp captured at init startup for relative console log timestamps.")
+
+(defvar *console-log-stream* nil
+  "Optional stream (e.g. /dev/console or *standard-output*) receiving mirrored log lines.")
+
+(defun %uptime-seconds ()
+  (max 0.0d0
+       (- (/ (get-internal-real-time)
+             (float internal-time-units-per-second 1.0d0))
+          *boot-monotonic-seconds*)))
+
 (defclass log-record ()
   ((timestamp :initarg :timestamp :reader log-record-timestamp
               :initform (get-universal-time))
@@ -30,8 +44,16 @@
 (defvar *log-ring* (make-log-ring :capacity 1024)
   "Global bounded structured log ring for cl-init.")
 
+(defun format-log-line (rec &optional (uptime (%uptime-seconds)))
+  "Format LOG-RECORD into a crisp single-line serial console representation."
+  (format nil "[~8,3F] [~5A] [~(~A~)] ~A"
+          uptime
+          (string-upcase (symbol-name (log-record-level rec)))
+          (log-record-subsystem rec)
+          (log-record-message rec)))
+
 (defun record-log (level subsystem message &key data (ring *log-ring*))
-  "Append a structured LOG-RECORD to RING and return it."
+  "Append a structured LOG-RECORD to RING, optionally mirror to *CONSOLE-LOG-STREAM*, and return it."
   (let* ((rec (make-instance 'log-record
                              :level level
                              :subsystem subsystem
@@ -42,6 +64,10 @@
     (setf (aref (log-ring-buffer ring) idx) rec
           (log-ring-head ring) (mod (1+ idx) cap)
           (log-ring-count ring) (min cap (1+ (log-ring-count ring))))
+    (when (and *console-log-stream* (eq ring *log-ring*))
+      (ignore-errors
+        (write-line (format-log-line rec) *console-log-stream*)
+        (force-output *console-log-stream*)))
     rec))
 
 (defun recent-logs (&key (limit 50) subsystem (ring *log-ring*))

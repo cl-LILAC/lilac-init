@@ -37,6 +37,7 @@
    (process           :initarg :process           :accessor service-process           :initform nil)
    (output-stream     :initarg :output-stream     :accessor service-output-stream     :initform nil)
    (cgroup            :initarg :cgroup            :accessor service-cgroup            :initform nil)
+   (autostart         :initarg :autostart         :accessor service-autostart         :initform t)
    (restart-policy    :initarg :restart-policy    :accessor service-restart-policy    :initform :on-failure)
    (restart-count     :initarg :restart-count     :accessor service-restart-count     :initform 0)
    (max-restarts      :initarg :max-restarts      :accessor service-max-restarts      :initform 5)
@@ -73,6 +74,7 @@
     (sort acc #'string< :key (lambda (s) (symbol-name (service-name s))))))
 
 (defmacro define-service (name &key command dependencies
+                                 (autostart t)
                                  (restart-policy :on-failure)
                                  (max-restarts 5)
                                  (backoff-seconds 0.25)
@@ -84,6 +86,7 @@
                    :name ',name
                    :command ,command
                    :dependencies ',dependencies
+                   :autostart ,autostart
                    :restart-policy ,restart-policy
                    :max-restarts ,max-restarts
                    :backoff-seconds ,backoff-seconds
@@ -92,18 +95,22 @@
                                (format nil "/sys/fs/cgroup/cl-init/~(~A~)" ',name)))))
 
 (defun service->plist (svc)
-  (list :name (service-name svc)
-        :command (service-command svc)
-        :dependencies (service-dependencies svc)
-        :state (service-state svc)
-        :pid (service-pid svc)
-        :cgroup (service-cgroup svc)
-        :restart-policy (service-restart-policy svc)
-        :restart-count (service-restart-count svc)
-        :max-restarts (service-max-restarts svc)
-        :exit-status (service-exit-status svc)
-        :description (service-description svc)
-        :last-fault (service-last-fault svc)))
+  (let ((cg-stats (when (fboundp 'read-cgroup-stats)
+                    (read-cgroup-stats (service-cgroup svc)))))
+    (list :name (service-name svc)
+          :command (service-command svc)
+          :dependencies (service-dependencies svc)
+          :autostart (service-autostart svc)
+          :state (service-state svc)
+          :pid (service-pid svc)
+          :cgroup (service-cgroup svc)
+          :cgroup-stats cg-stats
+          :restart-policy (service-restart-policy svc)
+          :restart-count (service-restart-count svc)
+          :max-restarts (service-max-restarts svc)
+          :exit-status (service-exit-status svc)
+          :description (service-description svc)
+          :last-fault (service-last-fault svc))))
 
 (defun resolve-start-order (&optional target-names)
   "Return SERVICE instances in valid topological start order.

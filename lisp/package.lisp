@@ -1,7 +1,7 @@
 (defpackage #:cl-init
   (:use #:cl)
   (:export
-   ;; Structured log ring
+   ;; Structured log ring & console sink
    #:log-record
    #:log-record-timestamp
    #:log-record-level
@@ -10,7 +10,10 @@
    #:log-record-data
    #:log-ring
    #:*log-ring*
+   #:*console-log-stream*
+   #:*boot-monotonic-seconds*
    #:make-log-ring
+   #:format-log-line
    #:record-log
    #:recent-logs
    #:log-record->plist
@@ -24,6 +27,7 @@
    #:service-process
    #:service-output-stream
    #:service-cgroup
+   #:service-autostart
    #:service-restart-policy
    #:service-restart-count
    #:service-max-restarts
@@ -51,6 +55,35 @@
    #:mark-failed
    #:disable-service
    #:handle-service-fault
+   ;; Portable Linux PID 1 syscalls, cmdline, poll, orphan reaping, cgroup2
+   #:parse-kernel-cmdline
+   #:read-kernel-cmdline
+   #:cmdline-value
+   #:parse-proc-mounts
+   #:read-proc-mounts
+   #:mountpoint-entry
+   #:mount-option-present-p
+   #:ensure-mount
+   #:ensure-root-rw
+   #:remount-root-ro
+   #:mount-early-filesystems
+   #:set-system-hostname
+   #:read-etc-hostname
+   #:bring-up-loopback
+   #:poll-fds
+   #:reap-orphans
+   #:*cgroup-root*
+   #:cgroup2-available-p
+   #:ensure-service-cgroup
+   #:attach-pid-to-cgroup
+   #:kill-service-cgroup
+   #:read-cgroup-stats
+   #:install-pid1-signal-handlers
+   #:execute-power-action
+   ;; Declarative boot manifest loader
+   #:*default-manifest-path*
+   #:load-service-manifest
+   #:load-service-manifest-string
    ;; Supervisor (real process supervision + fault registry + events)
    #:supervisor
    #:*supervisor*
@@ -58,7 +91,10 @@
    #:supervisor-running-p
    #:supervisor-shutdown-action
    #:supervisor-socket-server
+   #:supervisor-orphans-reaped
+   #:supervisor-reap-orphans-p
    #:start-service
+   #:start-autostart-services
    #:stop-service
    #:restart-service
    #:stop-all-services
@@ -72,12 +108,16 @@
    ;; Control protocol
    #:+protocol-version+
    #:handle-control-request
-   ;; Unix domain socket server & client
+   ;; Unix domain socket + serial control server & client
+   #:*default-control-socket-path*
    #:control-server
    #:control-server-socket-path
    #:control-client-conn
+   #:control-serial-conn
    #:start-control-server
    #:stop-control-server
+   #:attach-control-serial
+   #:control-server-poll-fds
    #:poll-control-server
    #:broadcast-control-event
    #:connect-control-client
@@ -85,5 +125,6 @@
    #:write-control-message
    #:read-control-message
    #:control-call
-   ;; Entrypoint
-   #:cl-init-main))
+   ;; Entrypoints
+   #:cl-init-main
+   #:cl-init-cli-main))

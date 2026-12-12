@@ -1,33 +1,236 @@
 (in-package #:cl-init)
 
+;;; ---------------------------------------------------------------------------
+;;; PID 1 Boot Sequence, Fault Containment, and CLI Entrypoint
+;;; ---------------------------------------------------------------------------
+
 (defun %current-pid ()
   (sb-posix:getpid))
 
-(defun cl-init-main (&key dry-run socket-path (serve nil))
-  "Entrypoint for the standalone cl-init SBCL image.
-- Default non-PID-1 smoke call (`:dry-run t :serve nil`) verifies init state and returns.
-- With `:dry-run t :serve t :socket-path \"/tmp/cl-init.sock\"`, runs the real
-  supervisor + Unix control socket loop unprivileged on the host.
-- Real PID 1 early-boot mounts/reboot syscalls land in Slice 2."
-  (let ((pid (%current-pid)))
+(defun %open-console-stream ()
+  "Open /dev/console for PID 1 log mirroring, falling back to *STANDARD-OUTPUT*."
+  (or (ignore-errors
+        (open "/dev/console" :direction :output :if-exists :append :if-does-not-exist nil))
+      *standard-output*))
+
+(defun %detect-default-control-dev (cmdline)
+  "Resolve serial control device from kernel cmdline or auto-detect virtio-serial port."
+  (or (cmdline-value cmdline "lilac.control_dev")
+      (when (probe-file "/dev/virtio-ports/org.lilac.control")
+        "/dev/virtio-ports/org.lilac.control")))
+
+(defun %run-resilient-pid1-supervisor (sup)
+  "Run SUP inside a fault-containment barrier so unexpected Lisp errors never kill PID 1."
+  (loop
+    (let ((action
+            (handler-case
+                (run-supervisor sup)
+              (error (c)
+                (record-log :error :init
+                            (format nil "Caught unhandled supervisor error in PID 1: ~A" c)
+                            :data (list :condition (princ-to-string c)))
+                (ignore-errors
+                  (when *console-log-stream*
+                    (format *console-log-stream* "~&[PID 1 FAULT CONTAINED] ~A~%" c)
+                    (force-output *console-log-stream*)))
+                (sleep 0.5)
+                nil))))
+      (when action
+        (return action)))))
+
+(defun %boot-pid1 (&key socket-path control-dev manifest-path)
+  "Full Linux PID 1 early boot, service startup, supervision, and clean power transition."
+  (sb-ext:disable-debugger)
+  (setf *boot-monotonic-seconds* (%monotonic-seconds))
+  (let ((console (%open-console-stream)))
+    (setf *console-log-stream* console)
     (record-log :info :init
-                (format nil "cl-init starting (pid=~D dry-run=~A serve=~A)"
-                        pid (not (null dry-run)) (not (null serve)))
-                :data (list :pid pid :dry-run (not (null dry-run)) :serve (not (null serve))))
+                (format nil "LILAC cl-init starting as PID 1 (SBCL ~A on ~A)"
+                        (lisp-implementation-version) (machine-type)))
+    ;; 1. Early mounts
+    (let* ((early-cmdline (read-kernel-cmdline))
+           (ro-root (cmdline-value early-cmdline "lilac.ro_root")))
+      (mount-early-filesystems :remount-rw (not ro-root)))
+    ;; 2. Re-read /proc/cmdline now that /proc is guaranteed mounted
+    (let* ((cmdline (read-kernel-cmdline))
+           (hostname (or (cmdline-value cmdline "lilac.hostname")
+                         (read-etc-hostname)
+                         "lilac"))
+           (manifest (or manifest-path
+                         (cmdline-value cmdline "lilac.manifest")
+                         *default-manifest-path*))
+           (ctrl-dev (or control-dev
+                         (%detect-default-control-dev cmdline)))
+           (sock-path (or socket-path *default-control-socket-path*)))
+      ;; 3. Basic host setup & signal handlers
+      (set-system-hostname hostname)
+      (bring-up-loopback)
+      (install-pid1-signal-handlers :pid 1)
+      ;; 4. Control server (/run/cl-init/control.sock + optional serial/virtio-serial bridge)
+      (let* ((srv (start-control-server sock-path))
+             (sup (make-supervisor :socket-server srv :tick-seconds 0.1 :reap-orphans-p t)))
+        (setf *supervisor* sup)
+        (when ctrl-dev
+          (attach-control-serial srv ctrl-dev))
+        ;; 5. Load declarative boot manifest & start autostart services
+        (handler-case
+            (load-service-manifest :path manifest :if-does-not-exist :warn)
+          (error (c)
+            (record-log :error :init
+                        (format nil "Failed to load manifest ~A: ~A" manifest c))))
+        (handler-case
+            (start-autostart-services sup)
+          (error (c)
+            (record-log :error :init
+                        (format nil "Error starting autostart services: ~A" c))))
+        ;; 6. Readiness banner for serial monitors / QEMU smoke tests
+        (record-log :info :init
+                    (format nil "LILAC cl-init PID 1 ready (host=~A services=~D cgroup2=~A control-dev=~A)"
+                            hostname
+                            (hash-table-count *services*)
+                            (if (cgroup2-available-p) "yes" "no")
+                            (or ctrl-dev "none"))
+                    :data (list :hostname hostname
+                                :services (hash-table-count *services*)
+                                :cgroup2 (cgroup2-available-p)
+                                :control-dev ctrl-dev))
+        ;; 7. Supervise until power action requested, then power off / reboot cleanly
+        (let ((action
+                (unwind-protect
+                     (%run-resilient-pid1-supervisor sup)
+                  (ignore-errors (stop-control-server srv))
+                  (setf *supervisor* nil))))
+          (execute-power-action (or action :poweroff) :pid 1))))))
+
+(defun cl-init-main (&key dry-run socket-path control-dev manifest-path
+                          (serve nil) (console nil))
+  "Programmatic entrypoint for cl-init.
+- When PID == 1 and DRY-RUN is NIL, executes the full Linux PID 1 boot & supervision loop.
+- With :DRY-RUN T :SERVE NIL (or non-PID-1 without :SERVE), runs smoke check and returns :DRY-RUN-OK.
+- With :SERVE T, runs the real supervisor + Unix socket (+ optional serial control & manifest) unprivileged."
+  (let ((pid (%current-pid)))
+    (when console
+      (setf *console-log-stream* *standard-output*))
     (cond
-      ((and (or dry-run (not (= pid 1))) (not serve))
+      ((and (= pid 1) (not dry-run))
+       (%boot-pid1 :socket-path socket-path
+                   :control-dev control-dev
+                   :manifest-path manifest-path))
+      ((not serve)
+       (record-log :info :init
+                   (format nil "cl-init starting (pid=~D dry-run=~A serve=NIL)"
+                           pid (not (null dry-run)))
+                   :data (list :pid pid :dry-run (not (null dry-run)) :serve nil))
        (format t "~&cl-init: running in non-PID-1 / dry-run mode (pid=~D, services=~D)~%"
                pid (hash-table-count *services*))
        :dry-run-ok)
-      ((or dry-run (not (= pid 1)))
+      (t
+       (setf *boot-monotonic-seconds* (%monotonic-seconds))
+       (record-log :info :init
+                   (format nil "cl-init serving in non-PID-1 mode (pid=~D)" pid)
+                   :data (list :pid pid :dry-run (not (null dry-run)) :serve t))
+       (when manifest-path
+         (load-service-manifest :path manifest-path :if-does-not-exist :error))
        (let* ((path (or socket-path
                         (format nil "/tmp/cl-init-~D.sock" pid)))
               (srv (start-control-server path))
-              (sup (make-supervisor :socket-server srv)))
+              (sup (make-supervisor :socket-server srv :tick-seconds 0.05)))
          (setf *supervisor* sup)
+         (install-pid1-signal-handlers :pid pid)
+         (when control-dev
+           (attach-control-serial srv control-dev))
+         (start-autostart-services sup)
          (unwind-protect
               (run-supervisor sup)
            (stop-control-server srv)
-           (setf *supervisor* nil))))
-      (t
-       (error "Real PID 1 boot loop (mount/reboot syscalls) is scheduled for Slice 2.")))))
+           (setf *supervisor* nil)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Standalone CLI helper (--ctl / --serve / --dry-run / PID 1 auto-detect)
+;;; ---------------------------------------------------------------------------
+
+(defun %shortcut->control-request (arg)
+  (cond
+    ((string-equal arg "ping")     '(:id 1 :op :ping :args nil))
+    ((string-equal arg "list")     '(:id 1 :op :list-services :args nil))
+    ((string-equal arg "faults")   '(:id 1 :op :list-faults :args nil))
+    ((string-equal arg "logs")     '(:id 1 :op :recent-logs :args (:limit 50)))
+    ((string-equal arg "poweroff") '(:id 1 :op :system-power :args (:action :poweroff)))
+    ((string-equal arg "reboot")   '(:id 1 :op :system-power :args (:action :reboot)))
+    ((string-equal arg "halt")     '(:id 1 :op :system-power :args (:action :halt)))
+    ((string-equal arg "stop")     '(:id 1 :op :system-power :args (:action :stop)))
+    (t
+     (let ((form (%safe-parse-sexp-line arg)))
+       (if (and (listp form) (getf form :id))
+           form
+           (append (list :id 1) form))))))
+
+(defun %parse-cli-args (argv)
+  "Parse POSIX argv (excluding program name) into a keyword plist."
+  (let ((mode :auto)
+        (socket-path nil)
+        (control-dev nil)
+        (manifest-path nil)
+        (console nil)
+        (ctl-expr nil)
+        (i 0)
+        (n (length argv)))
+    (loop while (< i n) do
+      (let ((a (nth i argv)))
+        (cond
+          ((string= a "--dry-run")     (setf mode :dry-run))
+          ((string= a "--serve")       (setf mode :serve))
+          ((string= a "--console")     (setf console t))
+          ((string= a "--socket")      (incf i) (setf socket-path (nth i argv)))
+          ((string= a "--control-dev") (incf i) (setf control-dev (nth i argv)))
+          ((string= a "--manifest")    (incf i) (setf manifest-path (nth i argv)))
+          ((string= a "--ctl")
+           (setf mode :ctl)
+           (incf i) (setf socket-path (nth i argv))
+           (incf i) (setf ctl-expr (nth i argv)))
+          ((or (string= a "-h") (string= a "--help"))
+           (setf mode :help))))
+      (incf i))
+    (list :mode mode
+          :socket-path socket-path
+          :control-dev control-dev
+          :manifest-path manifest-path
+          :console console
+          :ctl-expr ctl-expr)))
+
+(defun cl-init-cli-main ()
+  "Executable toplevel for build/cl-init. Auto-boots PID 1 when getpid()==1."
+  (let ((pid (%current-pid)))
+    (when (= pid 1)
+      (cl-init-main :dry-run nil)
+      ;; Never return from PID 1
+      (loop (sleep 1)))
+    (let* ((opts (%parse-cli-args (rest sb-ext:*posix-argv*)))
+           (mode (getf opts :mode)))
+      (case mode
+        (:help
+         (format t "Usage: cl-init [--dry-run | --serve | --ctl SOCKET EXPR]~%")
+         (format t "  --serve [--socket PATH] [--control-dev DEV] [--manifest FILE] [--console]~%")
+         (format t "  --ctl SOCKET (ping|list|faults|logs|poweroff|reboot|'<sexp>')~%")
+         (sb-ext:exit :code 0))
+        (:ctl
+         (handler-case
+             (let* ((sock (or (getf opts :socket-path) *default-control-socket-path*))
+                    (req (%shortcut->control-request (or (getf opts :ctl-expr) "ping")))
+                    (resp (control-call sock req :timeout-seconds 5.0)))
+               (format t "~S~%" resp)
+               (sb-ext:exit :code (if (getf resp :ok) 0 1)))
+           (error (c)
+             (format *error-output* "cl-init --ctl error: ~A~%" c)
+             (sb-ext:exit :code 2))))
+        (:serve
+         (cl-init-main :dry-run t
+                       :serve t
+                       :socket-path (getf opts :socket-path)
+                       :control-dev (getf opts :control-dev)
+                       :manifest-path (getf opts :manifest-path)
+                       :console (getf opts :console))
+         (sb-ext:exit :code 0))
+        (otherwise
+         (cl-init-main :dry-run t :serve nil :console (getf opts :console))
+         (sb-ext:exit :code 0))))))

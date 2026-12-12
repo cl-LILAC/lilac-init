@@ -270,5 +270,175 @@
     (stop-control-server srv)
     (setf *supervisor* nil)))
 
+;;; ===========================================================================
+;;; Part C: Slice 2 PID 1 Primitives, Manifest, Console Sink, Poll, & Serial Bridge
+;;; ===========================================================================
+
+(format t "~&Running Slice 2 PID 1, manifest, poll(2), and serial control tests...~%")
+
+;; 13. Kernel cmdline & /proc/mounts parsing
+(let ((cmd (parse-kernel-cmdline
+            "console=ttyS0 ro init=/usr/local/bin/cl-init lilac.control_dev=/dev/ttyS1 lilac.hostname=eeepc")))
+  (check "parse-kernel-cmdline extracts key=value parameters"
+         (and (string= (cmdline-value cmd "lilac.control_dev") "/dev/ttyS1")
+              (string= (cmdline-value cmd "lilac.hostname") "eeepc")
+              (eq (cmdline-value cmd "ro") t)
+              (string= (cmdline-value cmd "missing" "fallback") "fallback"))))
+
+(let ((mounts (parse-proc-mounts
+               (format nil "/dev/vda2 / ext4 ro,relatime 0 0~%proc /proc proc rw,nosuid,nodev,noexec 0 0~%"))))
+  (let ((root (mountpoint-entry "/" mounts)))
+    (check "parse-proc-mounts locates root mount and detects ro option"
+           (and root
+                (string= (getf root :fstype) "ext4")
+                (mount-option-present-p (getf root :options) "ro")
+                (not (mount-option-present-p (getf root :options) "rw"))))))
+
+;; 14. Declarative boot manifest loader + *read-eval* rejection
+(clear-services)
+(let ((loaded (load-service-manifest-string
+               "(:name :heartbeat
+                 :command (\"/bin/sh\" \"-c\" \"echo tick\")
+                 :restart-policy :always
+                 :autostart t
+                 :description \"Heartbeat\")
+                (service :name :manual-job
+                         :command (\"/bin/true\")
+                         :dependencies (:heartbeat)
+                         :autostart nil)")))
+  (check "manifest loader registers both plist and (service ...) descriptors"
+         (and (= (length loaded) 2)
+              (service-autostart (find-service :heartbeat :errorp t))
+              (not (service-autostart (find-service :manual-job :errorp t)))
+              (equal (service-dependencies (find-service :manual-job :errorp t))
+                     '(:heartbeat)))))
+
+(check "manifest loader rejects #.(...) read-eval injection"
+       (handler-case
+           (progn
+             (load-service-manifest-string "(:name #.(+ 1 2) :command (\"/bin/true\"))")
+             nil)
+         (error () t)))
+
+;; 15. Console log mirroring
+(let* ((buf (make-string-output-stream))
+       (*console-log-stream* buf))
+  (record-log :warn :serial "hello-serial-console")
+  (let ((out (get-output-stream-string buf)))
+    (check "record-log mirrors formatted timestamped lines to *console-log-stream*"
+           (and (search "[WARN ]" out)
+                (search "[serial]" out)
+                (search "hello-serial-console" out)))))
+
+;; 16. poll(2) wakes immediately on pipe readiness
+(multiple-value-bind (rfd wfd) (sb-posix:pipe)
+  (unwind-protect
+       (let ((oct (sb-ext:string-to-octets "x")))
+         (check "poll-fds times out cleanly when fd is idle"
+                (= (poll-fds (list rfd) 10) 0))
+         (sb-sys:with-pinned-objects (oct)
+           (sb-posix:write wfd (sb-sys:vector-sap oct) 1))
+         (check "poll-fds wakes immediately when fd becomes readable"
+                (= (poll-fds (list rfd) 200) 1)))
+    (ignore-errors (sb-posix:close rfd))
+    (ignore-errors (sb-posix:close wfd))))
+
+;; 17. Non-PID-1 execute-power-action is a safe no-op
+(check "execute-power-action safely no-ops when not PID 1"
+       (eq (execute-power-action :poweroff :pid 12345) :poweroff))
+
+;; 18. Real Linux PTY serial control bridge (raw termios + non-echo + s-expr RPC + events)
+(sb-alien:define-alien-routine ("grantpt" %test-grantpt) sb-alien:int (fd sb-alien:int))
+(sb-alien:define-alien-routine ("unlockpt" %test-unlockpt) sb-alien:int (fd sb-alien:int))
+(sb-alien:define-alien-routine ("ptsname" %test-ptsname) sb-alien:c-string (fd sb-alien:int))
+
+(clear-services)
+(define-service :pty-echo
+  :command '("/bin/sh" "-c" "echo pty-svc-up; exec sleep 30")
+  :autostart nil
+  :description "Service started over serial control bridge")
+
+(let* ((master-fd (sb-posix:open "/dev/ptmx" (logior sb-posix:o-rdwr sb-posix:o-noctty)))
+       (slave-path nil)
+       (sock-path (format nil "/tmp/cl-init-pty-test-~D.sock" (sb-posix:getpid)))
+       (srv nil)
+       (sup nil)
+       (sup-thread nil))
+  (unwind-protect
+       (progn
+         (%test-grantpt master-fd)
+         (%test-unlockpt master-fd)
+         (setf slave-path (%test-ptsname master-fd))
+         (setf srv (start-control-server sock-path)
+               sup (make-supervisor :socket-server srv :tick-seconds 0.02))
+         (setf *supervisor* sup)
+         (let ((sconn (attach-control-serial srv slave-path)))
+           (check "attach-control-serial opens real Linux PTY in raw non-echo mode"
+                  (not (null sconn))))
+         (setf sup-thread
+               (sb-thread:make-thread (lambda () (run-supervisor sup))
+                                      :name "cl-init-pty-test-supervisor"))
+         (wait-until (lambda () (supervisor-running-p sup)) :timeout 2.0)
+
+         ;; Helper to write a request line into PTY master and read back one response line
+         (labels ((pty-write (str)
+                    (let ((oct (sb-ext:string-to-octets str :external-format :utf-8)))
+                      (sb-sys:with-pinned-objects (oct)
+                        (sb-posix:write master-fd (sb-sys:vector-sap oct) (length oct)))))
+                  (pty-read-sexp (&key (timeout 2.0))
+                    (let ((buf (make-array 256 :element-type '(unsigned-byte 8)
+                                           :adjustable t :fill-pointer 0))
+                          (ch (make-array 1 :element-type '(unsigned-byte 8)))
+                          (deadline (+ (/ (get-internal-real-time)
+                                          (float internal-time-units-per-second 1.0d0))
+                                       timeout)))
+                      (loop
+                        (when (>= (/ (get-internal-real-time)
+                                     (float internal-time-units-per-second 1.0d0))
+                                  deadline)
+                          (return nil))
+                        (when (> (poll-fds (list master-fd) 20) 0)
+                          (let ((n (sb-sys:with-pinned-objects (ch)
+                                     (sb-posix:read master-fd (sb-sys:vector-sap ch) 1))))
+                            (when (and n (= n 1))
+                              (let ((b (aref ch 0)))
+                                (if (= b 10)
+                                    (let ((*read-eval* nil)
+                                          (*package* (find-package :cl-init)))
+                                      (return (read-from-string
+                                               (sb-ext:octets-to-string buf :external-format :utf-8))))
+                                    (vector-push-extend b buf))))))))))
+           ;; Send :ping over serial PTY (proves non-echo + s-expr dispatch!)
+           (pty-write (format nil "(:id 101 :op :ping :args nil)~%"))
+           (let ((resp (pty-read-sexp)))
+             (check "serial PTY control bridge answers :ping without echoing request"
+                    (and (listp resp)
+                         (eql (getf resp :id) 101)
+                         (getf resp :ok)
+                         (getf (getf resp :result) :pong))))
+           ;; Start :pty-echo over serial PTY
+           (pty-write (format nil "(:id 102 :op :start-service :args (:name :pty-echo))~%"))
+           (let ((resp (pty-read-sexp)))
+             (check "serial PTY control bridge can start a real supervised service"
+                    (and (listp resp)
+                         (eql (getf resp :id) 102)
+                         (getf resp :ok)
+                         (eq (getf (getf resp :result) :state) :running))))
+           ;; Clean stop via serial PTY
+           (pty-write (format nil "(:id 103 :op :system-power :args (:action :stop))~%"))
+           (let ((resp (pty-read-sexp)))
+             (check "serial PTY control bridge accepts :system-power :stop"
+                    (and (listp resp)
+                         (eql (getf resp :id) 103)
+                         (getf resp :ok))))
+           (sb-thread:join-thread sup-thread)
+           (setf sup-thread nil)))
+    (when (and sup-thread (sb-thread:thread-alive-p sup-thread))
+      (setf (supervisor-running-p sup) nil)
+      (ignore-errors (sb-thread:join-thread sup-thread)))
+    (when srv (stop-control-server srv))
+    (ignore-errors (sb-posix:close master-fd))
+    (setf *supervisor* nil)))
+
 (format t "~&Results: ~D passed, ~D failed.~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))

@@ -1,7 +1,7 @@
 (in-package #:cl-init)
 
 (defparameter +protocol-version+ 0
-  "Wire protocol version for /run/cl-init/control.sock.")
+  "Wire protocol version for /run/cl-init/control.sock and serial control channels.")
 
 (defun %ok-response (id result)
   (list :id id :ok t :result result))
@@ -25,7 +25,13 @@ REQUEST is a plist of (:id <int> :op <keyword> :args <plist>)."
            (%ok-response id (list :pong t
                                   :protocol-version +protocol-version+
                                   :pid (sb-posix:getpid)
+                                  :pid1-p (= (sb-posix:getpid) 1)
+                                  :uptime-seconds (round (%uptime-seconds))
+                                  :cgroup2-p (cgroup2-available-p)
                                   :service-count (hash-table-count *services*)
+                                  :orphans-reaped (if supervisor
+                                                      (supervisor-orphans-reaped supervisor)
+                                                      0)
                                   :pending-faults (if supervisor
                                                       (hash-table-count
                                                        (supervisor-pending-faults supervisor))
@@ -84,7 +90,7 @@ REQUEST is a plist of (:id <int> :op <keyword> :args <plist>)."
              (%ok-response id (list :subscribed topics))))
           (:system-power
            (let ((action (or (getf args :action) :stop)))
-             (unless (member action '(:stop :reboot :poweroff :suspend))
+             (unless (member action '(:stop :reboot :poweroff :halt :suspend))
                (return-from handle-control-request
                  (%err-response id :invalid-power-action
                                 (format nil "Unsupported power action ~S" action))))

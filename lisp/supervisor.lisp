@@ -5,7 +5,7 @@
 ;;; ---------------------------------------------------------------------------
 
 (defgeneric poll-control-server (server supervisor)
-  (:documentation "Accept connections and dispatch pending control socket requests.")
+  (:documentation "Accept connections and dispatch pending control socket/serial requests.")
   (:method ((server null) supervisor)
     (declare (ignore supervisor))
     nil))
@@ -14,6 +14,11 @@
   (:documentation "Broadcast an async event envelope to subscribed control clients.")
   (:method ((server null) event-plist)
     (declare (ignore event-plist))
+    nil))
+
+(defgeneric control-server-poll-fds (server)
+  (:documentation "Return integer file descriptors to watch with poll(2).")
+  (:method ((server null))
     nil))
 
 ;;; ---------------------------------------------------------------------------
@@ -37,16 +42,19 @@
                      :initform (make-hash-table :test #'eql))
    (line-buffers     :initarg :line-buffers     :accessor supervisor-line-buffers
                      :initform (make-hash-table :test #'eq))
-   (tick-seconds     :initarg :tick-seconds     :accessor supervisor-tick-seconds     :initform 0.02))
+   (orphans-reaped   :initarg :orphans-reaped   :accessor supervisor-orphans-reaped   :initform 0)
+   (reap-orphans-p   :initarg :reap-orphans-p   :accessor supervisor-reap-orphans-p   :initform t)
+   (tick-seconds     :initarg :tick-seconds     :accessor supervisor-tick-seconds     :initform 0.1))
   (:documentation "Single-threaded non-blocking process & fault supervisor."))
 
 (defvar *supervisor* nil
   "Active default SUPERVISOR instance.")
 
-(defun make-supervisor (&key socket-server (tick-seconds 0.02))
+(defun make-supervisor (&key socket-server (tick-seconds 0.1) (reap-orphans-p t))
   (make-instance 'supervisor
                  :socket-server socket-server
-                 :tick-seconds tick-seconds))
+                 :tick-seconds tick-seconds
+                 :reap-orphans-p reap-orphans-p))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Event emission
@@ -123,7 +131,7 @@
   (setf (service-pid svc) nil))
 
 ;;; ---------------------------------------------------------------------------
-;;; Low-level process spawn & lifecycle (clean seam for Slice 2 posix_spawn)
+;;; Low-level process spawn & lifecycle
 ;;; ---------------------------------------------------------------------------
 
 (defun %spawn-service-now (sup svc)
@@ -148,9 +156,14 @@
                 (service-output-stream svc) (sb-ext:process-output proc)
                 (service-next-restart-time svc) nil
                 (service-exit-status svc) nil)
-          (record-log :info :service
-                      (format nil "Started service ~S (pid=~D)" (service-name svc) pid)
-                      :data (list :name (service-name svc) :pid pid :command cmd))
+          (let ((cg-attached (attach-pid-to-cgroup (service-cgroup svc) pid)))
+            (record-log :info :service
+                        (format nil "Started service ~S (pid=~D~:[~; cgroup2~])"
+                                (service-name svc) pid cg-attached)
+                        :data (list :name (service-name svc)
+                                    :pid pid
+                                    :command cmd
+                                    :cgroup2 cg-attached)))
           (%set-service-state sup svc :running)
           svc)
       (error (c)
@@ -267,8 +280,22 @@
         (%spawn-service-now sup svc)))
     (find-service name :errorp t)))
 
+(defun start-autostart-services (sup)
+  "Start all registered services with AUTOSTART enabled in topological order."
+  (let ((targets (loop for svc in (list-services)
+                       when (service-autostart svc)
+                         collect (service-name svc))))
+    (when targets
+      (let ((order (resolve-start-order targets)))
+        (dolist (svc order)
+          (unless (eq (service-state svc) :running)
+            (setf (service-restart-count svc) 0
+                  (service-next-restart-time svc) nil)
+            (%spawn-service-now sup svc)))
+        order))))
+
 (defun stop-service (sup name &key (timeout 2.0))
-  "Stop service NAME gracefully (SIGTERM -> timeout -> SIGKILL)."
+  "Stop service NAME gracefully (SIGTERM -> timeout -> cgroup.kill + SIGKILL)."
   (let ((svc (find-service name :errorp t)))
     (setf (service-next-restart-time svc) nil)
     (let ((proc (service-process svc)))
@@ -281,10 +308,13 @@
                    (sleep 0.01)))
         (when (sb-ext:process-alive-p proc)
           (record-log :warn :service
-                      (format nil "Service ~S did not exit on SIGTERM; sending SIGKILL" name)
+                      (format nil "Service ~S did not exit on SIGTERM; escalating to SIGKILL" name)
                       :data (list :name name :pid (service-pid svc)))
+          (kill-service-cgroup (service-cgroup svc))
           (ignore-errors (sb-ext:process-kill proc sb-posix:sigkill))
           (ignore-errors (sb-ext:process-wait proc)))))
+    ;; Even if direct child exited on SIGTERM, clean any remaining grandchildren in its cgroup2
+    (kill-service-cgroup (service-cgroup svc))
     (%close-service-process sup svc)
     (%set-service-state sup svc :stopped)
     (record-log :info :service
@@ -304,7 +334,7 @@
         (stop-service sup (service-name svc))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Non-blocking supervision tick & main loop
+;;; Non-blocking supervision tick & poll(2)-driven main loop
 ;;; ---------------------------------------------------------------------------
 
 (defun poll-services (sup)
@@ -339,21 +369,53 @@
            (when (and due (>= now due))
              (%spawn-service-now sup svc))))))))
 
+(defun %supervisor-poll-fds (sup)
+  "Gather all non-blocking fds (control server + child stdout streams) for poll(2)."
+  (let ((fds (when (supervisor-socket-server sup)
+               (copy-list (control-server-poll-fds (supervisor-socket-server sup))))))
+    (dolist (svc (list-services))
+      (let ((stream (service-output-stream svc)))
+        (when (and stream (open-stream-p stream) (typep stream 'sb-sys:fd-stream))
+          (let ((fd (ignore-errors (sb-sys:fd-stream-fd stream))))
+            (when (and (integerp fd) (>= fd 0))
+              (pushnew fd fds))))))
+    fds))
+
+(defun %supervisor-next-timeout-ms (sup)
+  "Compute poll(2) timeout in ms, clamped to nearest scheduled backoff restart."
+  (let ((max-ms (max 5 (round (* 1000.0d0 (supervisor-tick-seconds sup)))))
+        (now (%monotonic-seconds)))
+    (dolist (svc (list-services))
+      (when (eq (service-state svc) :backoff)
+        (let ((due (service-next-restart-time svc)))
+          (when due
+            (let ((rem-ms (max 1 (round (* 1000.0d0 (- due now))))))
+              (when (< rem-ms max-ms)
+                (setf max-ms rem-ms)))))))
+    max-ms))
+
 (defun supervisor-step (sup)
-  "Execute one non-blocking tick of the supervisor (control socket + services)."
+  "Execute one non-blocking tick of the supervisor (control channels + orphans + services)."
   (when (supervisor-socket-server sup)
     (poll-control-server (supervisor-socket-server sup) sup))
+  (when (supervisor-reap-orphans-p sup)
+    (let ((n (reap-orphans)))
+      (when (> n 0)
+        (incf (supervisor-orphans-reaped sup) n))))
   (poll-services sup))
 
 (defun run-supervisor (sup)
-  "Run the supervisor event loop until shutdown is requested."
+  "Run the poll(2)-driven supervisor event loop until shutdown is requested."
   (setf (supervisor-running-p sup) t
         (supervisor-shutdown-action sup) nil)
   (unwind-protect
        (loop while (and (supervisor-running-p sup)
                         (null (supervisor-shutdown-action sup)))
              do (supervisor-step sup)
-                (sleep (supervisor-tick-seconds sup)))
+                (when (and (supervisor-running-p sup)
+                           (null (supervisor-shutdown-action sup)))
+                  (poll-fds (%supervisor-poll-fds sup)
+                            (%supervisor-next-timeout-ms sup))))
     (setf (supervisor-running-p sup) nil)
     (stop-all-services sup))
   (supervisor-shutdown-action sup))
