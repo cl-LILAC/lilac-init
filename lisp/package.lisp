@@ -74,12 +74,21 @@
    #:reap-orphans
    #:*cgroup-root*
    #:cgroup2-available-p
+   #:setup-cgroup2-hierarchy
    #:ensure-service-cgroup
    #:attach-pid-to-cgroup
    #:kill-service-cgroup
    #:read-cgroup-stats
    #:install-pid1-signal-handlers
    #:execute-power-action
+   ;; Netlink kobject uevent hotplug monitor
+   #:uevent-monitor
+   #:open-uevent-monitor
+   #:close-uevent-monitor
+   #:uevent-monitor-fd
+   #:uevent-monitor-count
+   #:parse-uevent-packet
+   #:poll-uevent-monitor
    ;; Declarative boot manifest loader
    #:*default-manifest-path*
    #:load-service-manifest
@@ -91,6 +100,7 @@
    #:supervisor-running-p
    #:supervisor-shutdown-action
    #:supervisor-socket-server
+   #:supervisor-uevent-monitor
    #:supervisor-orphans-reaped
    #:supervisor-reap-orphans-p
    #:start-service

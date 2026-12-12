@@ -11,6 +11,7 @@
      (:file "log")
      (:file "service")
      (:file "linux")
+     (:file "uevent")
      (:file "manifest")
      (:file "supervisor")
      (:file "protocol")

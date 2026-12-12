@@ -251,6 +251,7 @@ Bare tokens map to (TOKEN . T); KEY=VALUE tokens map to (KEY . VALUE)."
   (ensure-mount "tmpfs"    "/dev/shm"       "tmpfs"    (logior +ms-nosuid+ +ms-nodev+) "mode=1777")
   (ensure-mount "tmpfs"    "/run"           "tmpfs"    (logior +ms-nosuid+ +ms-nodev+) "mode=0755")
   (ensure-mount "cgroup2"  "/sys/fs/cgroup" "cgroup2"  (logior +ms-nosuid+ +ms-noexec+ +ms-nodev+))
+  (setup-cgroup2-hierarchy)
   (when remount-rw
     (ensure-root-rw))
   t)
@@ -414,10 +415,73 @@ Uses waitid(P_ALL, ..., WEXITED|WNOHANG|WNOWAIT) to peek first. Returns count of
 ;;; ---------------------------------------------------------------------------
 
 (defparameter *cgroup-root* "/sys/fs/cgroup/cl-init")
+(defparameter *desired-cgroup-controllers* '("memory" "pids" "cpu"))
 
 (defun cgroup2-available-p ()
   "Return T if cgroup v2 unified hierarchy is mounted at /sys/fs/cgroup."
   (and (probe-file "/sys/fs/cgroup/cgroup.controllers") t))
+
+(defun %read-cgroup-controllers (cgroup-dir)
+  "Return list of controller names available in CGROUP-DIR/cgroup.controllers."
+  (handler-case
+      (with-open-file (in (format nil "~A/cgroup.controllers" cgroup-dir)
+                          :direction :input)
+        (let ((line (or (read-line in nil "") ""))
+              (out '())
+              (start 0)
+              (len 0))
+          (setf len (length line))
+          (loop while (< start len) do
+            (loop while (and (< start len)
+                             (member (char line start) '(#\Space #\Tab #\Return #\Newline)))
+                  do (incf start))
+            (when (< start len)
+              (let ((s start))
+                (loop while (and (< start len)
+                                 (not (member (char line start)
+                                              '(#\Space #\Tab #\Return #\Newline))))
+                      do (incf start))
+                (push (subseq line s start) out))))
+          (nreverse out)))
+    (error () nil)))
+
+(defun %enable-subtree-controllers (cgroup-dir controllers)
+  "Enable each controller in CONTROLLERS (if available) on CGROUP-DIR/cgroup.subtree_control.
+Returns list of enabled controller names."
+  (let* ((available (%read-cgroup-controllers cgroup-dir))
+         (wanted (remove-if-not (lambda (c) (member c available :test #'string=))
+                                controllers))
+         (enabled '())
+         (ctl-path (format nil "~A/cgroup.subtree_control" cgroup-dir)))
+    (when (and wanted (probe-file ctl-path))
+      (dolist (ctrl wanted)
+        (handler-case
+            (progn
+              (with-open-file (out ctl-path
+                                   :direction :output
+                                   :if-exists :overwrite
+                                   :if-does-not-exist :error)
+                (format out "+~A" ctrl))
+              (push ctrl enabled))
+          (error () nil))))
+    (nreverse enabled)))
+
+(defun setup-cgroup2-hierarchy (&key (controllers *desired-cgroup-controllers*))
+  "Create *CGROUP-ROOT* and delegate memory/pids/cpu controllers to per-service child slices.
+Obeys cgroup v2's no-internal-process rule by keeping PID 1 in /sys/fs/cgroup while
+leaving *CGROUP-ROOT* process-free for delegation."
+  (when (cgroup2-available-p)
+    (handler-case
+        (let ((root-enabled (%enable-subtree-controllers "/sys/fs/cgroup" controllers)))
+          (%mkdir-p *cgroup-root* #o755)
+          (let ((sub-enabled (%enable-subtree-controllers *cgroup-root* controllers)))
+            (when sub-enabled
+              (record-log :info :init
+                          (format nil "Delegated cgroup2 controllers on ~A: ~{~A~^ ~}"
+                                  *cgroup-root* sub-enabled)
+                          :data (list :root root-enabled :delegated sub-enabled)))
+            sub-enabled))
+      (error () nil))))
 
 (defun ensure-service-cgroup (cgroup-path)
   "Create CGROUP-PATH under cgroup2 if available and writable. Returns CGROUP-PATH or NIL."

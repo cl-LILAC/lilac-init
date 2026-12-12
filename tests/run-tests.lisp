@@ -440,5 +440,27 @@
     (ignore-errors (sb-posix:close master-fd))
     (setf *supervisor* nil)))
 
+;; 19. Netlink kobject uevent packet parsing + live non-blocking socket bind
+(let* ((raw-str (format nil "add@/devices/pci0000:00/vda~CACTION=add~CDEVPATH=/devices/pci0000:00/vda~CSUBSYSTEM=block~CDEVNAME=vda~CDEVTYPE=disk~CSEQNUM=412~C"
+                        #\Nul #\Nul #\Nul #\Nul #\Nul #\Nul #\Nul))
+       (octets (sb-ext:string-to-octets raw-str :external-format :utf-8))
+       (ev (parse-uevent-packet octets)))
+  (check "parse-uevent-packet extracts action, subsystem, devname, devpath, and seqnum"
+         (and (eq (getf ev :action) :add)
+              (eq (getf ev :subsystem) :block)
+              (string= (getf ev :devname) "vda")
+              (string= (getf ev :devpath) "/devices/pci0000:00/vda")
+              (eql (getf ev :seqnum) 412))))
+
+(let ((umon (open-uevent-monitor)))
+  (unwind-protect
+       (progn
+         (check "open-uevent-monitor binds a real non-blocking NETLINK_KOBJECT_UEVENT fd"
+                (and umon (integerp (uevent-monitor-fd umon)) (>= (uevent-monitor-fd umon) 0)))
+         (when umon
+           (check "poll-uevent-monitor returns non-blocking 0 when idle"
+                  (>= (poll-uevent-monitor umon (lambda (ev) (declare (ignore ev)))) 0))))
+    (close-uevent-monitor umon)))
+
 (format t "~&Results: ~D passed, ~D failed.~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))

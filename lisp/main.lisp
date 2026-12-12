@@ -67,8 +67,13 @@
       (bring-up-loopback)
       (install-pid1-signal-handlers :pid 1)
       ;; 4. Control server (/run/cl-init/control.sock + optional serial/virtio-serial bridge)
+      ;;    plus kernel hotplug netlink uevent monitor
       (let* ((srv (start-control-server sock-path))
-             (sup (make-supervisor :socket-server srv :tick-seconds 0.1 :reap-orphans-p t)))
+             (umon (open-uevent-monitor))
+             (sup (make-supervisor :socket-server srv
+                                   :uevent-monitor umon
+                                   :tick-seconds 0.1
+                                   :reap-orphans-p t)))
         (setf *supervisor* sup)
         (when ctrl-dev
           (attach-control-serial srv ctrl-dev))
@@ -85,19 +90,22 @@
                         (format nil "Error starting autostart services: ~A" c))))
         ;; 6. Readiness banner for serial monitors / QEMU smoke tests
         (record-log :info :init
-                    (format nil "LILAC cl-init PID 1 ready (host=~A services=~D cgroup2=~A control-dev=~A)"
+                    (format nil "LILAC cl-init PID 1 ready (host=~A services=~D cgroup2=~A uevent=~A control-dev=~A)"
                             hostname
                             (hash-table-count *services*)
                             (if (cgroup2-available-p) "yes" "no")
+                            (if (uevent-monitor-fd umon) "yes" "no")
                             (or ctrl-dev "none"))
                     :data (list :hostname hostname
                                 :services (hash-table-count *services*)
                                 :cgroup2 (cgroup2-available-p)
+                                :uevent (not (null (uevent-monitor-fd umon)))
                                 :control-dev ctrl-dev))
         ;; 7. Supervise until power action requested, then power off / reboot cleanly
         (let ((action
                 (unwind-protect
                      (%run-resilient-pid1-supervisor sup)
+                  (ignore-errors (close-uevent-monitor umon))
                   (ignore-errors (stop-control-server srv))
                   (setf *supervisor* nil))))
           (execute-power-action (or action :poweroff) :pid 1))))))

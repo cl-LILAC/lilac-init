@@ -37,6 +37,7 @@
   ((running-p        :initarg :running-p        :accessor supervisor-running-p        :initform nil)
    (shutdown-action  :initarg :shutdown-action  :accessor supervisor-shutdown-action  :initform nil)
    (socket-server    :initarg :socket-server    :accessor supervisor-socket-server    :initform nil)
+   (uevent-monitor   :initarg :uevent-monitor   :accessor supervisor-uevent-monitor   :initform nil)
    (next-fault-id    :initarg :next-fault-id    :accessor supervisor-next-fault-id    :initform 1)
    (pending-faults   :initarg :pending-faults   :accessor supervisor-pending-faults
                      :initform (make-hash-table :test #'eql))
@@ -50,9 +51,10 @@
 (defvar *supervisor* nil
   "Active default SUPERVISOR instance.")
 
-(defun make-supervisor (&key socket-server (tick-seconds 0.1) (reap-orphans-p t))
+(defun make-supervisor (&key socket-server uevent-monitor (tick-seconds 0.1) (reap-orphans-p t))
   (make-instance 'supervisor
                  :socket-server socket-server
+                 :uevent-monitor uevent-monitor
                  :tick-seconds tick-seconds
                  :reap-orphans-p reap-orphans-p))
 
@@ -370,9 +372,12 @@
              (%spawn-service-now sup svc))))))))
 
 (defun %supervisor-poll-fds (sup)
-  "Gather all non-blocking fds (control server + child stdout streams) for poll(2)."
+  "Gather all non-blocking fds (control server + uevent netlink + child stdout streams) for poll(2)."
   (let ((fds (when (supervisor-socket-server sup)
                (copy-list (control-server-poll-fds (supervisor-socket-server sup))))))
+    (let ((ufd (uevent-monitor-fd (supervisor-uevent-monitor sup))))
+      (when (and (integerp ufd) (>= ufd 0))
+        (pushnew ufd fds)))
     (dolist (svc (list-services))
       (let ((stream (service-output-stream svc)))
         (when (and stream (open-stream-p stream) (typep stream 'sb-sys:fd-stream))
@@ -395,9 +400,20 @@
     max-ms))
 
 (defun supervisor-step (sup)
-  "Execute one non-blocking tick of the supervisor (control channels + orphans + services)."
+  "Execute one non-blocking tick of the supervisor (control channels + uevents + orphans + services)."
   (when (supervisor-socket-server sup)
     (poll-control-server (supervisor-socket-server sup) sup))
+  (when (supervisor-uevent-monitor sup)
+    (poll-uevent-monitor
+     (supervisor-uevent-monitor sup)
+     (lambda (ev)
+       (record-log :debug :uevent
+                   (format nil "uevent ~S ~S ~A"
+                           (getf ev :action)
+                           (getf ev :subsystem)
+                           (or (getf ev :devname) (getf ev :devpath) ""))
+                   :data ev)
+       (emit-event sup :uevent :kernel-uevent ev))))
   (when (supervisor-reap-orphans-p sup)
     (let ((n (reap-orphans)))
       (when (> n 0)

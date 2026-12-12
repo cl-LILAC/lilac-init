@@ -28,6 +28,9 @@ REQUEST is a plist of (:id <int> :op <keyword> :args <plist>)."
                                   :pid1-p (= (sb-posix:getpid) 1)
                                   :uptime-seconds (round (%uptime-seconds))
                                   :cgroup2-p (cgroup2-available-p)
+                                  :uevent-p (and supervisor
+                                                 (not (null (uevent-monitor-fd
+                                                             (supervisor-uevent-monitor supervisor)))))
                                   :service-count (hash-table-count *services*)
                                   :orphans-reaped (if supervisor
                                                       (supervisor-orphans-reaped supervisor)

@@ -20,7 +20,8 @@ build-image: | $(BUILD_DIR)
 		--eval '(require :sb-bsd-sockets)' \
 		--eval '(asdf:load-asd (merge-pathnames "cl-init.asd" (truename ".")))' \
 		--eval '(asdf:load-system "cl-init")' \
-		--eval '(sb-ext:save-lisp-and-die "$(IMAGE)" :toplevel (function cl-init:cl-init-cli-main) :executable t :compression (if (member :sb-core-compression *features*) t nil))'
+		--eval '(sb-ext:save-lisp-and-die "$(IMAGE).tmp" :toplevel (function cl-init:cl-init-cli-main) :executable t :compression (if (member :sb-core-compression *features*) t nil))'
+	mv -f "$(IMAGE).tmp" "$(IMAGE)"
 
 clean:
 	rm -rf $(BUILD_DIR)
