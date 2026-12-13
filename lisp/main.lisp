@@ -7,6 +7,31 @@
 (defun %current-pid ()
   (sb-posix:getpid))
 
+(defun %signal-notify-fd-if-present ()
+  "If env var LILAC_NOTIFY_FD is set to an integer fd >= 3, write \"ready\\n\" and close it.
+Returns T if a valid notify fd was signaled, NIL otherwise."
+  (let* ((raw (sb-posix:getenv "LILAC_NOTIFY_FD"))
+         (trimmed (when (stringp raw)
+                    (string-trim '(#\Space #\Tab #\Return #\Newline) raw)))
+         (fd (when (and trimmed (> (length trimmed) 0))
+               (ignore-errors (parse-integer trimmed)))))
+    (when (and (integerp fd) (>= fd 3))
+      (let ((octets (sb-ext:string-to-octets (format nil "ready~%") :external-format :utf-8))
+            (wrote nil))
+        (unwind-protect
+             (handler-case
+                 (let ((n (sb-sys:with-pinned-objects (octets)
+                            (sb-posix:write fd (sb-sys:vector-sap octets) (length octets)))))
+                   (setf wrote (and (integerp n) (> n 0))))
+               (error () nil))
+          (ignore-errors (sb-posix:close fd))
+          (ignore-errors (sb-posix:unsetenv "LILAC_NOTIFY_FD")))
+        (when wrote
+          (record-log :info :init
+                      (format nil "Signaled readiness on LILAC_NOTIFY_FD=~D" fd)
+                      :data (list :notify-fd fd)))
+        wrote))))
+
 (defun %open-console-stream ()
   "Open /dev/console for PID 1 log mirroring, falling back to *STANDARD-OUTPUT*."
   (or (ignore-errors
@@ -152,28 +177,39 @@
                pid (hash-table-count *services*))
        :dry-run-ok)
       (t
-       (let ((*active-manifest-path* (or manifest-path *active-manifest-path* *default-manifest-path*))
-             (*active-manifest-dir* (or manifest-dir *active-manifest-dir* *default-manifest-dir*)))
+       (let ((*active-manifest-path* (or manifest-path
+                                         *active-manifest-path*
+                                         (if manifest-dir :none *default-manifest-path*)))
+             (*active-manifest-dir* (or manifest-dir
+                                        *active-manifest-dir*
+                                        (if manifest-path :none *default-manifest-dir*))))
          (setf *boot-monotonic-seconds* (%monotonic-seconds))
          (record-log :info :init
                      (format nil "cl-init serving in non-PID-1 mode (pid=~D)" pid)
                      :data (list :pid pid :dry-run (not (null dry-run)) :serve t))
          (when manifest-path
-           (load-service-manifest :path manifest-path :if-does-not-exist :error))
-         (when (or manifest-path manifest-dir)
-           (load-service-manifest-dir :dir *active-manifest-dir*))
+           (load-service-manifest :path manifest-path :if-does-not-exist :warn))
+         (when manifest-dir
+           (load-service-manifest-dir :dir manifest-dir))
          (let* ((path (or socket-path
                           (format nil "/tmp/cl-init-~D.sock" pid)))
                 (srv (start-control-server path))
                 (sup (make-supervisor :socket-server srv :tick-seconds 0.05)))
            (setf *supervisor* sup)
-           (install-pid1-signal-handlers :pid pid)
-           (when control-dev
-             (attach-control-serial srv control-dev))
-           (start-autostart-services sup)
            (unwind-protect
-                (run-supervisor sup)
-             (stop-control-server srv)
+                (progn
+                  (install-pid1-signal-handlers :pid pid)
+                  (when control-dev
+                    (attach-control-serial srv control-dev))
+                  (handler-case
+                      (start-autostart-services sup)
+                    (error (c)
+                      (record-log :error :init
+                                  (format nil "Error starting autostart services: ~A" c))))
+                  (%signal-notify-fd-if-present)
+                  (run-supervisor sup))
+             (ignore-errors (stop-all-services sup))
+             (ignore-errors (stop-control-server srv))
              (setf *supervisor* nil))))))))
 
 ;;; ---------------------------------------------------------------------------
@@ -264,16 +300,23 @@
              (format *error-output* "cl-init --ctl error: ~A~%" c)
              (sb-ext:exit :code 2))))
         (:serve
+         (sb-ext:disable-debugger)
          (when (getf opts :generations-root)
            (setf *generations-root* (getf opts :generations-root)))
-         (cl-init-main :dry-run t
-                       :serve t
-                       :socket-path (getf opts :socket-path)
-                       :control-dev (getf opts :control-dev)
-                       :manifest-path (getf opts :manifest-path)
-                       :manifest-dir (getf opts :manifest-dir)
-                       :console (getf opts :console))
-         (sb-ext:exit :code 0))
+         (handler-case
+             (progn
+               (cl-init-main :dry-run t
+                             :serve t
+                             :socket-path (getf opts :socket-path)
+                             :control-dev (getf opts :control-dev)
+                             :manifest-path (getf opts :manifest-path)
+                             :manifest-dir (getf opts :manifest-dir)
+                             :console (getf opts :console))
+               (sb-ext:exit :code 0))
+           (error (c)
+             (format *error-output* "cl-init --serve error: ~A~%" c)
+             (force-output *error-output*)
+             (sb-ext:exit :code 2))))
         (otherwise
          (cl-init-main :dry-run t :serve nil :console (getf opts :console))
          (sb-ext:exit :code 0))))))

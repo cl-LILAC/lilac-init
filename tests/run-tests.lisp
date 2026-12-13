@@ -1229,5 +1229,295 @@
         (sb-ext:run-program "/bin/rm" (list "-rf" tmp-dir) :wait t))
       (setf *supervisor* nil))))
 
+;;; ===========================================================================
+;;; Part G: Per-User Session Supervisor (--serve) Hardening (ADR-006)
+;;; ===========================================================================
+
+(format t "~&Running --serve readiness (LILAC_NOTIFY_FD), missing-manifest, and teardown tests...~%")
+
+;; 1. Unit test: %signal-notify-fd-if-present with real pipe + invalid/low fd guards
+(let ((saved-env (sb-posix:getenv "LILAC_NOTIFY_FD")))
+  (unwind-protect
+       (progn
+         ;; Unset -> returns NIL cleanly
+         (sb-posix:unsetenv "LILAC_NOTIFY_FD")
+         (check "%signal-notify-fd-if-present returns NIL when LILAC_NOTIFY_FD is unset"
+                (null (cl-init::%signal-notify-fd-if-present)))
+
+         ;; fd < 3 (stderr=2) -> ignored safely, stderr stays open
+         (sb-posix:setenv "LILAC_NOTIFY_FD" "2" 1)
+         (check "%signal-notify-fd-if-present ignores fd < 3 without closing stderr"
+                (and (null (cl-init::%signal-notify-fd-if-present))
+                     (not (null (ignore-errors (sb-posix:fstat 2))))))
+
+         ;; Non-numeric -> ignored safely
+         (sb-posix:setenv "LILAC_NOTIFY_FD" "not-an-fd" 1)
+         (check "%signal-notify-fd-if-present ignores non-integer LILAC_NOTIFY_FD"
+                (null (cl-init::%signal-notify-fd-if-present)))
+
+         ;; Valid pipe fd >= 3 -> writes "ready\n", closes write end, unsets env var
+         (multiple-value-bind (rfd wfd) (sb-posix:pipe)
+           (unwind-protect
+                (progn
+                  (sb-posix:setenv "LILAC_NOTIFY_FD" (format nil "~D" wfd) 1)
+                  (let ((signaled (cl-init::%signal-notify-fd-if-present))
+                        (buf (make-array 32 :element-type '(unsigned-byte 8)))
+                        (closed-p (handler-case
+                                      (progn (sb-posix:fstat wfd) nil)
+                                    (sb-posix:syscall-error () t))))
+                    (let* ((n (sb-sys:with-pinned-objects (buf)
+                                (sb-posix:read rfd (sb-sys:vector-sap buf) 32)))
+                           (msg (when (and (integerp n) (> n 0))
+                                  (sb-ext:octets-to-string (subseq buf 0 n)
+                                                           :external-format :utf-8))))
+                      (check "%signal-notify-fd-if-present writes \"ready\\n\", closes fd, and unsets env"
+                             (and signaled
+                                  closed-p
+                                  (null (sb-posix:getenv "LILAC_NOTIFY_FD"))
+                                  (string= msg (format nil "ready~%")))))))
+             (ignore-errors (sb-posix:close rfd))
+             (ignore-errors (sb-posix:close wfd)))))
+    (if saved-env
+        (sb-posix:setenv "LILAC_NOTIFY_FD" saved-env 1)
+        (sb-posix:unsetenv "LILAC_NOTIFY_FD"))))
+
+;; 2. End-to-end --serve subprocess tests via lilac-spawn --notify-fifo
+(let* ((tmp-dir (format nil "/tmp/cl-init-serve-test-~D" (sb-posix:getpid)))
+       (manifest-dir (format nil "~A/services.d" tmp-dir))
+       (missing-manifest (format nil "~A/missing-services.lisp" tmp-dir))
+       (broken-manifest (format nil "~A/broken-services.lisp" tmp-dir))
+       (helper (find-spawn-helper))
+       (img-path (probe-file "build/cl-init"))
+       (src-newest (reduce #'max
+                           (mapcar (lambda (p) (or (file-write-date p) 0))
+                                   '("lisp/main.lisp" "lisp/protocol.lisp"
+                                     "lisp/supervisor.lisp" "lisp/manifest.lisp"))))
+       (use-image (and img-path (>= (or (file-write-date img-path) 0) src-newest)))
+       (serve-prefix (if use-image
+                         (list (namestring img-path))
+                         (list "sbcl" "--noinform" "--non-interactive"
+                               "--eval" "(require :asdf)"
+                               "--eval" "(require :sb-posix)"
+                               "--eval" "(require :sb-bsd-sockets)"
+                               "--eval" "(asdf:load-asd (merge-pathnames \"cl-init.asd\" (truename \".\")))"
+                               "--eval" "(asdf:load-system \"cl-init\")"
+                               "--eval" "(cl-init:cl-init-cli-main)"
+                               "--end-toplevel-options"))))
+  (labels ((write-text (path text)
+             (ensure-directories-exist path)
+             (with-open-file (out path :direction :output :if-exists :supersede :external-format :utf-8)
+               (write-string text out)))
+           (pid-alive-p (pid)
+             (and (integerp pid)
+                  (> pid 0)
+                  (handler-case
+                      (progn (sb-posix:kill pid 0) t)
+                    (sb-posix:syscall-error () nil))))
+           (read-fifo-ready (fd &key (timeout 8.0))
+             (let ((acc (make-array 64 :element-type '(unsigned-byte 8)
+                                       :adjustable t :fill-pointer 0))
+                   (chunk (make-array 32 :element-type '(unsigned-byte 8)))
+                   (deadline (+ (/ (get-internal-real-time)
+                                   (float internal-time-units-per-second 1.0d0))
+                                timeout)))
+               (loop
+                 (when (>= (/ (get-internal-real-time)
+                              (float internal-time-units-per-second 1.0d0))
+                           deadline)
+                   (return (if (> (fill-pointer acc) 0)
+                               (sb-ext:octets-to-string acc :external-format :utf-8)
+                               nil)))
+                 (when (> (poll-fds (list fd) 50) 0)
+                   (let ((n (handler-case
+                                (sb-sys:with-pinned-objects (chunk)
+                                  (sb-posix:read fd (sb-sys:vector-sap chunk) 32))
+                              (sb-posix:syscall-error () nil))))
+                     (when (and (integerp n) (> n 0))
+                       (dotimes (i n)
+                         (vector-push-extend (aref chunk i) acc))
+                       (when (position 10 acc)
+                         (return (sb-ext:octets-to-string acc :external-format :utf-8))))))))))
+    (unwind-protect
+         (progn
+           (ensure-directories-exist (format nil "~A/x" manifest-dir))
+           (write-text (format nil "~A/10-user-sleeper.lisp" manifest-dir)
+                       "(:name :user-sleeper
+                         :command (\"/bin/sh\" \"-c\" \"echo user-sleeper-up; exec sleep 60\")
+                         :autostart t
+                         :restart-policy :on-failure
+                         :description \"Autostart user session sleeper\")")
+
+           ;; 2a. Missing --manifest + existing --manifest-dir + LILAC_NOTIFY_FD + :system-power :stop
+           (let* ((fifo1 (format nil "~A/notify1.fifo" tmp-dir))
+                  (sock1 (format nil "~A/serve1.sock" tmp-dir))
+                  (rfd nil)
+                  (proc nil)
+                  (child-pid nil))
+             (unwind-protect
+                  (progn
+                    (make-named-fifo fifo1 #o600)
+                    (setf rfd (sb-posix:open fifo1 (logior sb-posix:o-rdonly sb-posix:o-nonblock)))
+                    (setf proc (sb-ext:run-program
+                                helper
+                                (append (list "--notify-fifo" fifo1 "--")
+                                        serve-prefix
+                                        (list "--serve"
+                                              "--socket" sock1
+                                              "--manifest" missing-manifest
+                                              "--manifest-dir" manifest-dir))
+                                :search t
+                                :wait nil
+                                :input nil
+                                :output nil
+                                :error nil))
+                    (let ((ready-msg (read-fifo-ready rfd :timeout 8.0)))
+                      (check "--serve with missing --manifest + --manifest-dir starts cleanly and signals \"ready\\n\" on LILAC_NOTIFY_FD"
+                             (and (stringp ready-msg)
+                                  (string= ready-msg (format nil "ready~%")))))
+
+                    ;; Verify :ping returns :ok t, :pid1-p nil, matching PID, and drop-in service count
+                    (let* ((ping (control-call sock1 '(:id 501 :op :ping :args nil) :timeout-seconds 3.0))
+                           (res (getf ping :result)))
+                      (check "--serve :ping returns :ok T, :pid1-p NIL, and actual process PID"
+                             (and (getf ping :ok)
+                                  (getf res :pong)
+                                  (null (getf res :pid1-p))
+                                  (eql (getf res :pid) (sb-ext:process-pid proc))
+                                  (eql (getf res :service-count) 1))))
+
+                    ;; Verify autostart child service is running with a live PID
+                    (let* ((insp (control-call sock1 '(:id 502 :op :inspect-object
+                                                       :args (:kind :service :name :user-sleeper))))
+                           (info (getf insp :result)))
+                      (setf child-pid (getf info :pid))
+                      (check "--serve autostart service from --manifest-dir is :RUNNING with live PID"
+                             (and (getf insp :ok)
+                                  (eq (getf info :state) :running)
+                                  (pid-alive-p child-pid))))
+
+                    ;; Add a second drop-in and verify :reload-manifests works with missing main manifest
+                    (write-text (format nil "~A/20-user-manual.lisp" manifest-dir)
+                                "(:name :user-manual
+                                  :command (\"/bin/true\")
+                                  :autostart nil
+                                  :description \"Added via reload\")")
+                    (let* ((rel (control-call sock1 '(:id 503 :op :reload-manifests :args nil)))
+                           (res (getf rel :result)))
+                      (check "--serve :reload-manifests picks up new drop-in when main manifest is missing"
+                             (and (getf rel :ok)
+                                  (equal (getf res :added) '(:user-manual))
+                                  (eql (getf res :total) 2))))
+
+                    ;; Stop via (:op :system-power :args (:action :stop)) and verify child is cleanly stopped
+                    (let ((stop-resp (control-call sock1 '(:id 504 :op :system-power :args (:action :stop)))))
+                      (check "--serve accepts (:op :system-power :args (:action :stop))"
+                             (and (getf stop-resp :ok)
+                                  (eq (getf (getf stop-resp :result) :action) :stop))))
+                    (check "--serve exits cleanly (code 0) after :system-power :stop"
+                           (and (wait-until (lambda () (not (sb-ext:process-alive-p proc))) :timeout 5.0)
+                                (eql (sb-ext:process-exit-code proc) 0)))
+                    (check "supervised child service is terminated (not orphaned) when --serve stops via :system-power :stop"
+                           (wait-until (lambda () (not (pid-alive-p child-pid))) :timeout 2.0)))
+               (when (and proc (sb-ext:process-alive-p proc))
+                 (ignore-errors (sb-ext:process-kill proc sb-posix:sigkill))
+                 (ignore-errors (sb-ext:process-wait proc)))
+               (when proc (ignore-errors (sb-ext:process-close proc)))
+               (when (pid-alive-p child-pid)
+                 (ignore-errors (sb-posix:kill child-pid sb-posix:sigkill)))
+               (when rfd (ignore-errors (sb-posix:close rfd)))))
+
+           ;; 2b. --manifest-dir alone (no --manifest) + SIGTERM graceful child teardown
+           (let* ((fifo2 (format nil "~A/notify2.fifo" tmp-dir))
+                  (sock2 (format nil "~A/serve2.sock" tmp-dir))
+                  (rfd nil)
+                  (proc nil)
+                  (child-pid nil))
+             (unwind-protect
+                  (progn
+                    (make-named-fifo fifo2 #o600)
+                    (setf rfd (sb-posix:open fifo2 (logior sb-posix:o-rdonly sb-posix:o-nonblock)))
+                    (setf proc (sb-ext:run-program
+                                helper
+                                (append (list "--notify-fifo" fifo2 "--")
+                                        serve-prefix
+                                        (list "--serve"
+                                              "--socket" sock2
+                                              "--manifest-dir" manifest-dir))
+                                :search t
+                                :wait nil
+                                :input nil
+                                :output nil
+                                :error nil))
+                    (let ((ready-msg (read-fifo-ready rfd :timeout 8.0)))
+                      (check "--serve with --manifest-dir alone (no --manifest) signals \"ready\\n\""
+                             (and (stringp ready-msg)
+                                  (string= ready-msg (format nil "ready~%")))))
+
+                    (let* ((ping (control-call sock2 '(:id 511 :op :ping :args nil) :timeout-seconds 3.0))
+                           (res (getf ping :result))
+                           (rel (control-call sock2 '(:id 512 :op :reload-manifests :args nil)))
+                           (insp (control-call sock2 '(:id 513 :op :inspect-object
+                                                       :args (:kind :service :name :user-sleeper)))))
+                      (setf child-pid (getf (getf insp :result) :pid))
+                      (check "--serve with --manifest-dir alone loads only drop-ins and supports :reload-manifests"
+                             (and (getf ping :ok)
+                                  (null (getf res :pid1-p))
+                                  (eql (getf res :service-count) 2)
+                                  (getf rel :ok)
+                                  (eql (getf (getf rel :result) :total) 2)
+                                  (pid-alive-p child-pid))))
+
+                    ;; Send SIGTERM directly to --serve and verify clean exit + child teardown
+                    (sb-posix:kill (sb-ext:process-pid proc) sb-posix:sigterm)
+                    (check "--serve exits cleanly (code 0) on SIGTERM"
+                           (and (wait-until (lambda () (not (sb-ext:process-alive-p proc))) :timeout 5.0)
+                                (eql (sb-ext:process-exit-code proc) 0)))
+                    (check "supervised child service is terminated (not orphaned) when --serve receives SIGTERM"
+                           (wait-until (lambda () (not (pid-alive-p child-pid))) :timeout 2.0)))
+               (when (and proc (sb-ext:process-alive-p proc))
+                 (ignore-errors (sb-ext:process-kill proc sb-posix:sigkill))
+                 (ignore-errors (sb-ext:process-wait proc)))
+               (when proc (ignore-errors (sb-ext:process-close proc)))
+               (when (pid-alive-p child-pid)
+                 (ignore-errors (sb-posix:kill child-pid sb-posix:sigkill)))
+               (when rfd (ignore-errors (sb-posix:close rfd)))))
+
+           ;; 2c. Existing --manifest with invalid syntax fails cleanly (non-zero, no ready)
+           (write-text broken-manifest
+                       "(:name :broken :command (\"/bin/true\") :readiness :invalid-mode)")
+           (let* ((fifo3 (format nil "~A/notify3.fifo" tmp-dir))
+                  (sock3 (format nil "~A/serve3.sock" tmp-dir))
+                  (rfd nil)
+                  (proc nil))
+             (unwind-protect
+                  (progn
+                    (make-named-fifo fifo3 #o600)
+                    (setf rfd (sb-posix:open fifo3 (logior sb-posix:o-rdonly sb-posix:o-nonblock)))
+                    (setf proc (sb-ext:run-program
+                                helper
+                                (append (list "--notify-fifo" fifo3 "--")
+                                        serve-prefix
+                                        (list "--serve"
+                                              "--socket" sock3
+                                              "--manifest" broken-manifest))
+                                :search t
+                                :wait nil
+                                :input nil
+                                :output nil
+                                :error nil))
+                    (let ((exited (wait-until (lambda () (not (sb-ext:process-alive-p proc))) :timeout 8.0))
+                          (ready-msg (read-fifo-ready rfd :timeout 0.1)))
+                      (check "--serve exits non-zero without signaling ready when existing --manifest has invalid syntax"
+                             (and exited
+                                  (not (eql (sb-ext:process-exit-code proc) 0))
+                                  (null ready-msg)))))
+               (when (and proc (sb-ext:process-alive-p proc))
+                 (ignore-errors (sb-ext:process-kill proc sb-posix:sigkill))
+                 (ignore-errors (sb-ext:process-wait proc)))
+               (when proc (ignore-errors (sb-ext:process-close proc)))
+               (when rfd (ignore-errors (sb-posix:close rfd))))))
+      (ignore-errors
+        (sb-ext:run-program "/bin/rm" (list "-rf" tmp-dir) :wait t)))))
+
 (format t "~&Results: ~D passed, ~D failed.~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))

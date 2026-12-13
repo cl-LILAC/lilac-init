@@ -606,12 +606,18 @@ and spawn automatically as soon as those dependencies become :RUNNING."
         (stop-service sup (service-name svc))
         (start-service sup (service-name svc))))))
 
-(defun stop-all-services (sup)
+(defun stop-all-services (sup &key (timeout 2.0))
   "Stop all active services in reverse dependency order."
   (let ((order (ignore-errors (reverse (resolve-start-order)))))
     (dolist (svc (or order (list-services)))
       (when (member (service-state svc) '(:running :starting :waiting :backoff))
-        (stop-service sup (service-name svc))))))
+        (handler-case
+            (stop-service sup (service-name svc) :timeout timeout)
+          (error (c)
+            (record-log :error :service
+                        (format nil "Error stopping service ~S during shutdown: ~A"
+                                (service-name svc) c)
+                        :data (list :name (service-name svc)))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Non-blocking supervision tick & poll(2)-driven main loop
