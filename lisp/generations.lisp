@@ -33,17 +33,20 @@
 ;;; ---------------------------------------------------------------------------
 
 (defun %valid-slug-char-p (ch)
-  (or (alphanumericp ch)
-      (char= ch #\-)
-      (char= ch #\_)
-      (char= ch #\.)))
+  (let ((code (char-code ch)))
+    (or (<= 48 code 57)   ; 0-9
+        (<= 65 code 90)   ; A-Z
+        (<= 97 code 122)  ; a-z
+        (char= ch #\-)
+        (char= ch #\_)
+        (char= ch #\.))))
 
 (defun %validate-slug (str kind)
   (unless (and (stringp str)
                (> (length str) 0)
                (<= (length str) 128)
                (not (string= str "."))
-               (not (string= str ".."))
+               (not (search ".." str))
                (every #'%valid-slug-char-p str))
     (error 'generation-error
            :code :invalid-generation-slug
