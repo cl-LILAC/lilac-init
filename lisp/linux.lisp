@@ -87,6 +87,20 @@
   (request sb-alien:unsigned-long)
   (argp    (* sb-alien:unsigned-char)))
 
+(sb-alien:define-alien-routine ("mkfifo" %c-mkfifo) sb-alien:int
+  (path sb-alien:c-string)
+  (mode sb-alien:unsigned-int))
+
+(defun make-named-fifo (path &optional (mode #o600))
+  "Create a POSIX named FIFO at PATH with permissions MODE. Returns PATH on success."
+  (when (probe-file path)
+    (ignore-errors (delete-file path)))
+  (ensure-directories-exist path)
+  (let ((rc (%c-mkfifo path mode)))
+    (unless (zerop rc)
+      (error "mkfifo(~A) failed: errno=~D" path (%errno)))
+    path))
+
 (defun %errno ()
   (sb-alien:get-errno))
 
@@ -315,8 +329,20 @@ Bare tokens map to (TOKEN . T); KEY=VALUE tokens map to (KEY . VALUE)."
       nil)))
 
 ;;; ---------------------------------------------------------------------------
-;;; Non-blocking poll(2) wait helper
+;;; Non-blocking poll(2) wait helper (reusable alien buffer — zero per-tick churn)
 ;;; ---------------------------------------------------------------------------
+
+(defvar *pollfd-buf* nil)
+(defvar *pollfd-cap* 0)
+
+(defun %ensure-pollfd-buf (needed)
+  (when (or (null *pollfd-buf*) (< *pollfd-cap* needed))
+    (when *pollfd-buf*
+      (sb-alien:free-alien *pollfd-buf*))
+    (let ((new-cap (max 64 (* 2 needed))))
+      (setf *pollfd-buf* (sb-alien:make-alien pollfd new-cap)
+            *pollfd-cap* new-cap)))
+  *pollfd-buf*)
 
 (defun poll-fds (fds timeout-ms)
   "Wait up to TIMEOUT-MS milliseconds for POLLIN on integer file descriptors FDS.
@@ -327,18 +353,15 @@ Returns number of ready fds (or 0 on timeout / EINTR)."
           (when (> timeout-ms 0)
             (sleep (/ timeout-ms 1000.0d0)))
           0)
-        (let ((arr (sb-alien:make-alien pollfd n)))
-          (unwind-protect
-               (progn
-                 (loop for fd in fds
-                       for idx from 0
-                       do (let ((slot (sb-alien:deref arr idx)))
-                            (setf (sb-alien:slot slot 'fd) fd
-                                  (sb-alien:slot slot 'events) +pollin+
-                                  (sb-alien:slot slot 'revents) 0)))
-                 (let ((rc (%c-poll arr n (max 0 (truncate timeout-ms)))))
-                   (if (< rc 0) 0 rc)))
-            (sb-alien:free-alien arr))))))
+        (let ((arr (%ensure-pollfd-buf n)))
+          (loop for fd in fds
+                for idx from 0
+                do (let ((slot (sb-alien:deref arr idx)))
+                     (setf (sb-alien:slot slot 'fd) fd
+                           (sb-alien:slot slot 'events) +pollin+
+                           (sb-alien:slot slot 'revents) 0)))
+          (let ((rc (%c-poll arr n (max 0 (truncate timeout-ms)))))
+            (if (< rc 0) 0 rc))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; PID 1 Orphan Reaping (safe alongside SBCL's sb-ext:run-program)
@@ -348,6 +371,12 @@ Returns number of ready fds (or 0 on timeout / EINTR)."
   #+64-bit 16
   #-64-bit 12
   "Byte offset of si_pid inside Linux glibc siginfo_t.")
+
+(defvar *waitid-siginfo-buf* nil)
+
+(defun %ensure-waitid-siginfo-buf ()
+  (or *waitid-siginfo-buf*
+      (setf *waitid-siginfo-buf* (sb-alien:make-alien sb-alien:unsigned-char 128))))
 
 (defun %read-le-s32 (buf offset)
   (let ((u (logior (sb-alien:deref buf offset)
@@ -375,39 +404,38 @@ Returns number of ready fds (or 0 on timeout / EINTR)."
 (defun reap-orphans (&key (max-reap 64))
   "Reap exited orphan grandchildren without stealing exit status from SBCL-managed processes.
 Uses waitid(P_ALL, ..., WEXITED|WNOHANG|WNOWAIT) to peek first. Returns count of reaped orphans."
-  (let ((reaped 0))
-    (sb-alien:with-alien ((info (sb-alien:array sb-alien:unsigned-char 128)))
-      (dotimes (_ max-reap)
-        (dotimes (i 128) (setf (sb-alien:deref info i) 0))
-        (let ((rc (%c-waitid +p-all+ 0
-                             (sb-alien:cast info (* sb-alien:unsigned-char))
-                             (logior +wexited+ +wnohang+ +wnowait+))))
-          (when (/= rc 0)
+  (let ((reaped 0)
+        (info (%ensure-waitid-siginfo-buf)))
+    (dotimes (_ max-reap)
+      (dotimes (i 128) (setf (sb-alien:deref info i) 0))
+      (let ((rc (%c-waitid +p-all+ 0 info
+                           (logior +wexited+ +wnohang+ +wnowait+))))
+        (when (/= rc 0)
+          (return))
+        (let ((pid (%read-le-s32 info +siginfo-pid-offset+)))
+          (when (<= pid 0)
             (return))
-          (let ((pid (%read-le-s32 info +siginfo-pid-offset+)))
-            (when (<= pid 0)
-              (return))
-            (if (member pid (%known-sbcl-child-pids))
-                ;; Let SBCL reap its own active process table entry cleanly, then stop peeking
-                ;; if it wasn't consumed to avoid spinning.
-                (let ((fn (find-symbol "GET-PROCESSES-STATUS-CHANGES" :sb-impl)))
-                  (if (and fn (fboundp fn))
-                      (ignore-errors (funcall fn))
-                      (return))
-                  ;; Verify it actually got reaped before looping
-                  (when (member pid (%known-sbcl-child-pids))
-                    (return)))
-                ;; True orphaned grandchild: reap it specifically by PID
-                (handler-case
-                    (multiple-value-bind (rpid status)
-                        (sb-posix:waitpid pid sb-posix:wnohang)
-                      (when (> rpid 0)
-                        (incf reaped)
-                        (record-log :debug :init
-                                    (format nil "Reaped orphan pid=~D (status=~D)" rpid status)
-                                    :data (list :pid rpid :status status))))
-                  (sb-posix:syscall-error ()
-                    (return))))))))
+          (if (member pid (%known-sbcl-child-pids))
+              ;; Let SBCL reap its own active process table entry cleanly, then stop peeking
+              ;; if it wasn't consumed to avoid spinning.
+              (let ((fn (find-symbol "GET-PROCESSES-STATUS-CHANGES" :sb-impl)))
+                (if (and fn (fboundp fn))
+                    (ignore-errors (funcall fn))
+                    (return))
+                ;; Verify it actually got reaped before looping
+                (when (member pid (%known-sbcl-child-pids))
+                  (return)))
+              ;; True orphaned grandchild: reap it specifically by PID
+              (handler-case
+                  (multiple-value-bind (rpid status)
+                      (sb-posix:waitpid pid sb-posix:wnohang)
+                    (when (> rpid 0)
+                      (incf reaped)
+                      (record-log :debug :init
+                                  (format nil "Reaped orphan pid=~D (status=~D)" rpid status)
+                                  :data (list :pid rpid :status status))))
+                (sb-posix:syscall-error ()
+                  (return)))))))
     reaped))
 
 ;;; ---------------------------------------------------------------------------

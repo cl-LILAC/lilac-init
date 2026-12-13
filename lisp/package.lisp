@@ -11,6 +11,7 @@
    #:log-ring
    #:*log-ring*
    #:*console-log-stream*
+   #:*log-event-hook*
    #:*boot-monotonic-seconds*
    #:make-log-ring
    #:format-log-line
@@ -22,6 +23,18 @@
    #:service-name
    #:service-command
    #:service-dependencies
+   #:service-wants
+   #:service-after
+   #:service-user
+   #:service-group
+   #:service-env
+   #:service-clear-env
+   #:service-working-dir
+   #:service-stdio
+   #:service-setsid
+   #:service-readiness
+   #:service-readiness-timeout
+   #:service-ready-p
    #:service-state
    #:service-pid
    #:service-process
@@ -70,6 +83,7 @@
    #:set-system-hostname
    #:read-etc-hostname
    #:bring-up-loopback
+   #:make-named-fifo
    #:poll-fds
    #:reap-orphans
    #:*cgroup-root*
@@ -96,6 +110,8 @@
    ;; Supervisor (real process supervision + fault registry + events)
    #:supervisor
    #:*supervisor*
+   #:*spawn-helper-path*
+   #:find-spawn-helper
    #:make-supervisor
    #:supervisor-running-p
    #:supervisor-shutdown-action
@@ -108,6 +124,7 @@
    #:stop-service
    #:restart-service
    #:stop-all-services
+   #:notify-service-ready
    #:poll-services
    #:supervisor-step
    #:run-supervisor
@@ -120,6 +137,7 @@
    #:handle-control-request
    ;; Unix domain socket + serial control server & client
    #:*default-control-socket-path*
+   #:*max-control-clients*
    #:control-server
    #:control-server-socket-path
    #:control-client-conn

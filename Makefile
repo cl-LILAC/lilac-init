@@ -1,14 +1,26 @@
 SBCL         ?= sbcl
+CC           ?= cc
+CFLAGS       ?= -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE
 SBCL_HEAP_MB ?= 64
 BUILD_DIR    := build
 IMAGE        := $(BUILD_DIR)/cl-init
+SPAWN_BIN    := $(BUILD_DIR)/lilac-spawn
 
-.PHONY: test build-image clean
+.PHONY: all test test-spawn build-spawn build-image clean
+
+all: build-spawn build-image
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-test:
+build-spawn: | $(BUILD_DIR)
+	$(CC) $(CFLAGS) c/lilac_spawn.c -o "$(SPAWN_BIN).tmp"
+	mv -f "$(SPAWN_BIN).tmp" "$(SPAWN_BIN)"
+
+test-spawn:
+	./tests/test-spawn.sh
+
+test: build-spawn
 	$(SBCL) --noinform --non-interactive --load tests/run-tests.lisp
 
 # Low-RAM friendly standalone executable core (compressed via zstd when supported).

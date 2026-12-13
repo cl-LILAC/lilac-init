@@ -11,6 +11,7 @@
 
 (defparameter *default-control-socket-path* "/run/cl-init/control.sock")
 (defparameter *max-control-line-bytes* 65536)
+(defparameter *max-control-clients* 64)
 
 (defclass control-client-conn ()
   ((socket            :initarg :socket            :reader   conn-socket)
@@ -225,8 +226,16 @@ Returns the CONTROL-SERIAL-CONN or NIL if unavailable."
                        (error () nil))))
           (unless csock (return))
           (setf (sb-bsd-sockets:non-blocking-mode csock) t)
-          (push (make-instance 'control-client-conn :socket csock)
-                (control-server-clients server)))))))
+          (if (>= (length (control-server-clients server)) *max-control-clients*)
+              (progn
+                (ignore-errors
+                  (%send-octets-all csock
+                                    (%serialize-sexp-line
+                                     (%err-response nil :too-many-clients
+                                                    "Control server client limit reached"))))
+                (ignore-errors (sb-bsd-sockets:socket-close csock)))
+              (push (make-instance 'control-client-conn :socket csock)
+                    (control-server-clients server))))))))
 
 (defun %process-client-buffer (conn supervisor)
   (let ((buf (conn-buffer conn)))

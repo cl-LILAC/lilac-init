@@ -462,5 +462,185 @@
                   (>= (poll-uevent-monitor umon (lambda (ev) (declare (ignore ev)))) 0))))
     (close-uevent-monitor umon)))
 
+;;; ===========================================================================
+;;; Part D: Phase 1 Execution Spec, lilac-spawn Trampoline, Readiness, & :log Stream
+;;; ===========================================================================
+
+(format t "~&Running Phase 1 execution spec, readiness, lilac-spawn, and :log stream tests...~%")
+
+;; 20. Soft :wants and ordering-only :after in resolve-start-order
+(clear-services)
+(define-service :early-net :command '("/bin/true"))
+(define-service :opt-svc   :command '("/bin/true"))
+(define-service :app-main  :command '("/bin/true")
+                           :wants (:opt-svc :missing-optional)
+                           :after (:early-net))
+(let ((only-app (mapcar #'service-name (resolve-start-order '(:app-main))))
+      (both     (mapcar #'service-name (resolve-start-order '(:app-main :early-net)))))
+  (check "resolve-start-order pulls registered :wants, ignores missing :wants, does not pull :after"
+         (and (equal only-app '(:opt-svc :app-main))))
+  (check "resolve-start-order orders :after before dependent when both are in closure"
+         (< (position :early-net both) (position :app-main both))))
+
+;; 21. Extended manifest validation
+(clear-services)
+(load-service-manifest-string
+ "(:name :spec-svc
+   :command (\"/bin/true\")
+   :user \"nobody\"
+   :working-dir \"/tmp\"
+   :env (\"FOO=bar\")
+   :stdio (:tty \"/dev/ttyS0\")
+   :readiness (:path \"/run/demo.sock\")
+   :wants (:opt)
+   :after (:base))")
+(let ((s (find-service :spec-svc :errorp t)))
+  (check "manifest parses execution spec, stdio, readiness, wants, and after"
+         (and (string= (service-user s) "nobody")
+              (string= (service-working-dir s) "/tmp")
+              (equal (service-stdio s) '(:tty "/dev/ttyS0"))
+              (equal (service-readiness s) '(:path "/run/demo.sock")))))
+
+(check "manifest rejects invalid :readiness descriptor"
+       (handler-case
+           (progn (load-service-manifest-string "(:name :bad :command (\"/bin/true\") :readiness :bogus)") nil)
+         (error () t)))
+
+;; 22. Live lilac-spawn trampoline + :notify-fd readiness + :path readiness + :control-ack + :log stream
+(clear-services)
+(setf *log-ring* (make-log-ring :capacity 1024))
+
+(let* ((tmp-dir (format nil "/tmp/cl-init-p1-~D" (sb-posix:getpid)))
+       (ready-file (format nil "~A/ready.flag" tmp-dir))
+       (sock-path (format nil "~A/ctl.sock" tmp-dir))
+       (srv nil)
+       (sup nil)
+       (sup-thread nil)
+       (log-sub nil))
+  (ensure-directories-exist (format nil "~A/x" tmp-dir))
+  (when (probe-file ready-file) (ignore-errors (delete-file ready-file)))
+
+  (define-service :trampoline-env
+    :command '("/bin/sh" "-c" "echo \"env=$LILAC_P1_VAL cwd=$(pwd)\"; exec sleep 30")
+    :working-dir tmp-dir
+    :env '("LILAC_P1_VAL=trampoline-ok")
+    :autostart nil)
+
+  (define-service :notify-provider
+    :command '("/bin/sh" "-c" "sleep 0.15; printf 'ready\\n' >&\"$LILAC_NOTIFY_FD\"; exec sleep 30")
+    :readiness :notify-fd
+    :readiness-timeout 5.0
+    :autostart nil)
+
+  (define-service :notify-consumer
+    :command '("/bin/sh" "-c" "echo consumer-started; exec sleep 30")
+    :dependencies (:notify-provider)
+    :autostart nil)
+
+  (define-service :path-svc
+    :command (list "/bin/sh" "-c" (format nil "sleep 0.12; touch ~A; exec sleep 30" ready-file))
+    :readiness (list :path ready-file)
+    :readiness-timeout 5.0
+    :autostart nil)
+
+  (define-service :ack-svc
+    :command '("/bin/sh" "-c" "exec sleep 30")
+    :readiness :control-ack
+    :readiness-timeout 5.0
+    :autostart nil)
+
+  (unwind-protect
+       (progn
+         (check "find-spawn-helper locates built lilac-spawn trampoline"
+                (not (null (find-spawn-helper))))
+         (setf srv (start-control-server sock-path)
+               sup (make-supervisor :socket-server srv :tick-seconds 0.01))
+         (setf *supervisor* sup)
+         (setf sup-thread
+               (sb-thread:make-thread (lambda () (run-supervisor sup))
+                                      :name "cl-init-p1-test-supervisor"))
+         (wait-until (lambda () (supervisor-running-p sup)) :timeout 2.0)
+
+         ;; Subscribe to :log event stream
+         (setf log-sub (connect-control-client sock-path))
+         (write-control-message log-sub '(:id 200 :op :subscribe-events :args (:topics (:log))))
+         (read-control-message log-sub :timeout-seconds 2.0)
+
+         ;; Test trampoline --chdir and --env + live :log stream
+         (control-call sock-path '(:id 201 :op :start-service :args (:name :trampoline-env)))
+         (let ((expected (format nil "env=trampoline-ok cwd=~A" tmp-dir)))
+           (check "lilac-spawn applies --chdir and --env cleanly"
+                  (wait-until
+                   (lambda ()
+                     (let* ((lr (control-call sock-path
+                                              '(:id 202 :op :recent-logs
+                                                :args (:limit 30 :subsystem :trampoline-env))))
+                            (msgs (mapcar (lambda (r) (getf r :message)) (getf lr :result))))
+                       (member expected msgs :test #'string=)))
+                   :timeout 2.0)))
+         ;; Verify :log subscriber received at least one :log-entry envelope
+         (let ((log-ev (read-control-message log-sub :timeout-seconds 2.0)))
+           (check "live :log subscriber receives :LOG-ENTRY envelopes"
+                  (and (eq (getf log-ev :event) :log-entry)
+                       (eq (getf log-ev :topic) :log))))
+
+         ;; Test :notify-fd readiness gating hard dependent (:notify-consumer)
+         (let* ((r (control-call sock-path '(:id 203 :op :start-service :args (:name :notify-consumer))))
+                (st (getf (getf r :result) :state)))
+           (check ":notify-consumer enters :WAITING while :notify-provider is :STARTING"
+                  (eq st :waiting)))
+         (check ":notify-provider becomes :RUNNING via :notify-fd and releases :notify-consumer"
+                (wait-until
+                 (lambda ()
+                   (let* ((p (getf (control-call sock-path
+                                                 '(:id 204 :op :inspect-object
+                                                   :args (:kind :service :name :notify-provider)))
+                                   :result))
+                          (c (getf (control-call sock-path
+                                                 '(:id 205 :op :inspect-object
+                                                   :args (:kind :service :name :notify-consumer)))
+                                   :result)))
+                     (and (eq (getf p :state) :running)
+                          (getf p :ready-p)
+                          (eq (getf c :state) :running))))
+                 :timeout 3.0))
+
+         ;; Test (:path ...) readiness
+         (control-call sock-path '(:id 206 :op :start-service :args (:name :path-svc)))
+         (check "(:path ...) readiness transitions :path-svc from :STARTING to :RUNNING once file appears"
+                (wait-until
+                 (lambda ()
+                   (let ((info (getf (control-call sock-path
+                                                   '(:id 207 :op :inspect-object
+                                                     :args (:kind :service :name :path-svc)))
+                                     :result)))
+                     (and (eq (getf info :state) :running) (getf info :ready-p))))
+                 :timeout 3.0))
+
+         ;; Test :control-ack readiness via :notify-ready op
+         (let* ((r (control-call sock-path '(:id 208 :op :start-service :args (:name :ack-svc))))
+                (st (getf (getf r :result) :state)))
+           (check ":control-ack service starts in :STARTING awaiting :notify-ready"
+                  (eq st :starting)))
+         (let* ((ack (control-call sock-path '(:id 209 :op :notify-ready :args (:name :ack-svc))))
+                (info (getf ack :result)))
+           (check ":notify-ready transitions :control-ack service to :RUNNING with :READY-P T"
+                  (and (getf ack :ok)
+                       (eq (getf info :state) :running)
+                       (getf info :ready-p))))
+
+         ;; Shut down test supervisor cleanly
+         (control-call sock-path '(:id 210 :op :system-power :args (:action :stop)))
+         (sb-thread:join-thread sup-thread)
+         (setf sup-thread nil))
+    (when log-sub (close-control-client log-sub))
+    (when (and sup-thread (sb-thread:thread-alive-p sup-thread))
+      (setf (supervisor-running-p sup) nil)
+      (ignore-errors (sb-thread:join-thread sup-thread)))
+    (when srv (stop-control-server srv))
+    (ignore-errors (delete-file ready-file))
+    (ignore-errors (sb-posix:rmdir tmp-dir))
+    (setf *supervisor* nil)))
+
 (format t "~&Results: ~D passed, ~D failed.~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))

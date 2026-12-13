@@ -43,6 +43,7 @@ Error / Condition:
 | `:start-service` | `(:name <sym>)` | Start a service (and its dependencies). |
 | `:stop-service` | `(:name <sym>)` | Gracefully stop a service and its cgroup. |
 | `:restart-service` | `(:name <sym>)` | Restart a service cleanly. |
+| `:notify-ready` | `(:name <sym>)` | Mark a `:control-ack` (or `:starting`) service as ready (`:running`). |
 | `:list-faults` | `nil` | Return all pending interactive `service-fault` records awaiting operator restarts. |
 | `:recent-logs` | `(:limit 50 :subsystem nil)` | Return recent structured `log-record` snapshots. |
 | `:invoke-restart` | `(:fault-id <int> :restart <sym>)` | Resolve a pending interactive `service-fault` condition (`:retry-service`, `:disable-service`, `:mark-failed`). |
@@ -55,6 +56,12 @@ Error / Condition:
 
 ```lisp
 (:event :service-state-changed
+ :topic :service
  :timestamp 3981234567
  :data (:name :lisp-de :from :starting :to :running :pid 508))
 ```
+
+Topics and events emitted:
+- `:service` — `:service-state-changed`, `:service-ready`, `:service-fault`, `:service-fault-pending`
+- `:log` — `:log-entry` (live structured `log-record` stream for external loggers like `lilac-logd`)
+- `:uevent` — `:kernel-uevent` (parsed `NETLINK_KOBJECT_UEVENT` hotplug frames)

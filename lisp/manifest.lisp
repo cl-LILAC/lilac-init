@@ -25,11 +25,41 @@
     (t
      (error "Invalid manifest entry (expected service plist): ~S" form))))
 
+(defun %valid-stdio-p (stdio)
+  (or (member stdio '(:pipe :null))
+      (and (consp stdio)
+           (eq (first stdio) :tty)
+           (stringp (second stdio))
+           (null (cddr stdio)))))
+
+(defun %valid-readiness-p (r)
+  (or (member r '(:immediate :notify-fd :control-ack))
+      (and (consp r)
+           (eq (first r) :path)
+           (stringp (second r))
+           (null (cddr r)))))
+
+(defun %valid-user-or-group-p (val)
+  (or (null val)
+      (and (stringp val) (> (length val) 0))
+      (and (integerp val) (>= val 0))))
+
 (defun %validate-and-register-manifest-entry (form)
   (let* ((plist (%extract-service-plist form))
          (name (getf plist :name))
          (command (getf plist :command))
          (deps (getf plist :dependencies))
+         (wants (getf plist :wants))
+         (after (getf plist :after))
+         (user (getf plist :user))
+         (group (getf plist :group))
+         (env (getf plist :env))
+         (clear-env (not (null (getf plist :clear-env))))
+         (working-dir (getf plist :working-dir))
+         (stdio (if (member :stdio plist) (getf plist :stdio) :pipe))
+         (setsid (if (member :setsid plist) (not (null (getf plist :setsid))) nil))
+         (readiness (if (member :readiness plist) (getf plist :readiness) :immediate))
+         (readiness-timeout (or (getf plist :readiness-timeout) 15.0))
          (restart-policy (or (getf plist :restart-policy) :on-failure))
          (max-restarts (or (getf plist :max-restarts) 5))
          (backoff (or (getf plist :backoff-seconds) 0.5))
@@ -46,6 +76,24 @@
       (error "Manifest service ~S requires :command list of strings" name))
     (unless (and (listp deps) (every #'symbolp deps))
       (error "Manifest service ~S has invalid :dependencies: ~S" name deps))
+    (unless (and (listp wants) (every #'symbolp wants))
+      (error "Manifest service ~S has invalid :wants: ~S" name wants))
+    (unless (and (listp after) (every #'symbolp after))
+      (error "Manifest service ~S has invalid :after: ~S" name after))
+    (unless (%valid-user-or-group-p user)
+      (error "Manifest service ~S has invalid :user: ~S" name user))
+    (unless (%valid-user-or-group-p group)
+      (error "Manifest service ~S has invalid :group: ~S" name group))
+    (unless (and (listp env) (every (lambda (s) (and (stringp s) (position #\= s))) env))
+      (error "Manifest service ~S has invalid :env (expected list of \"KEY=VAL\"): ~S" name env))
+    (unless (or (null working-dir) (stringp working-dir))
+      (error "Manifest service ~S has invalid :working-dir: ~S" name working-dir))
+    (unless (%valid-stdio-p stdio)
+      (error "Manifest service ~S has invalid :stdio: ~S" name stdio))
+    (unless (%valid-readiness-p readiness)
+      (error "Manifest service ~S has invalid :readiness: ~S" name readiness))
+    (unless (and (realp readiness-timeout) (> readiness-timeout 0))
+      (error "Manifest service ~S has invalid :readiness-timeout: ~S" name readiness-timeout))
     (unless (member restart-policy '(:always :on-failure :never))
       (error "Manifest service ~S has invalid :restart-policy: ~S" name restart-policy))
     (register-service
@@ -53,6 +101,17 @@
                     :name name
                     :command command
                     :dependencies deps
+                    :wants wants
+                    :after after
+                    :user user
+                    :group group
+                    :env env
+                    :clear-env clear-env
+                    :working-dir working-dir
+                    :stdio stdio
+                    :setsid setsid
+                    :readiness readiness
+                    :readiness-timeout readiness-timeout
                     :restart-policy restart-policy
                     :max-restarts max-restarts
                     :backoff-seconds backoff

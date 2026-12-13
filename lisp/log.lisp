@@ -8,6 +8,13 @@
 (defvar *console-log-stream* nil
   "Optional stream (e.g. /dev/console or *standard-output*) receiving mirrored log lines.")
 
+(defvar *log-event-hook* nil
+  "Optional function of one argument (LOG-RECORD) invoked on each global log append
+to stream live :log events to subscribed clients (e.g. lilac-logd).")
+
+(defvar *in-log-event-hook* nil
+  "Reentrancy guard preventing recursive log emission inside *LOG-EVENT-HOOK*.")
+
 (defun %uptime-seconds ()
   (max 0.0d0
        (- (/ (get-internal-real-time)
@@ -68,6 +75,9 @@
       (ignore-errors
         (write-line (format-log-line rec) *console-log-stream*)
         (force-output *console-log-stream*)))
+    (when (and *log-event-hook* (not *in-log-event-hook*) (eq ring *log-ring*))
+      (let ((*in-log-event-hook* t))
+        (ignore-errors (funcall *log-event-hook* rec))))
     rec))
 
 (defun recent-logs (&key (limit 50) subsystem (ring *log-ring*))

@@ -71,6 +71,11 @@ REQUEST is a plist of (:id <int> :op <keyword> :args <plist>)."
              (error "No active supervisor attached"))
            (let ((svc (restart-service supervisor (getf args :name))))
              (%ok-response id (service->plist svc))))
+          (:notify-ready
+           (unless supervisor
+             (error "No active supervisor attached"))
+           (let ((svc (notify-service-ready supervisor (getf args :name))))
+             (%ok-response id (service->plist svc))))
           (:list-faults
            (%ok-response id (if supervisor
                                 (list-pending-faults supervisor)
