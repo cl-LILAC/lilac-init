@@ -47,10 +47,11 @@
     (record-log :info :init
                 (format nil "LILAC cl-init starting as PID 1 (SBCL ~A on ~A)"
                         (lisp-implementation-version) (machine-type)))
-    ;; 1. Early mounts
+    ;; 1. Early mounts + persistent /etc/fstab mounts (@home, @var-log, @lilac-generations, /efi)
     (let* ((early-cmdline (read-kernel-cmdline))
            (ro-root (cmdline-value early-cmdline "lilac.ro_root")))
-      (mount-early-filesystems :remount-rw (not ro-root)))
+      (mount-early-filesystems :remount-rw (not ro-root))
+      (mount-fstab))
     ;; 2. Re-read /proc/cmdline now that /proc is guaranteed mounted
     (let* ((cmdline (read-kernel-cmdline))
            (hostname (or (cmdline-value cmdline "lilac.hostname")

@@ -8,13 +8,16 @@
 ;;; ---------------------------------------------------------------------------
 
 ;;; Mount flags (<sys/mount.h> — architecture-independent on Linux)
-(defconstant +ms-rdonly+  1)
-(defconstant +ms-nosuid+  2)
-(defconstant +ms-nodev+   4)
-(defconstant +ms-noexec+  8)
-(defconstant +ms-remount+ 32)
-(defconstant +ms-bind+    4096)
-(defconstant +ms-move+    8192)
+(defconstant +ms-rdonly+     1)
+(defconstant +ms-nosuid+     2)
+(defconstant +ms-nodev+      4)
+(defconstant +ms-noexec+     8)
+(defconstant +ms-remount+    32)
+(defconstant +ms-noatime+    1024)
+(defconstant +ms-nodiratime+ 2048)
+(defconstant +ms-bind+       4096)
+(defconstant +ms-move+       8192)
+(defconstant +ms-relatime+   2097152)
 
 ;;; umount2 flags
 (defconstant +mnt-force+  1)
@@ -204,6 +207,67 @@ Bare tokens map to (TOKEN . T); KEY=VALUE tokens map to (KEY . VALUE)."
         (when (string= part opt)
           (return t))
         (setf start (1+ end))))))
+
+(defun parse-mount-options (options-string)
+  "Split comma-separated mount OPTIONS-STRING into (VALUES vfs-flags fs-data-or-nil noauto-p nofail-p).
+VFS flags (ro, nosuid, nodev, noexec, noatime, nodiratime, relatime) are translated to Linux
+mount(2) bitmask flags so filesystems like btrfs/vfat receive only fs-specific options in DATA."
+  (let ((flags 0)
+        (fs-opts '())
+        (noauto nil)
+        (nofail nil))
+    (when (and (stringp options-string) (> (length options-string) 0))
+      (let ((start 0) (len (length options-string)))
+        (loop while (<= start len) do
+          (let* ((comma (position #\, options-string :start start))
+                 (end (or comma len))
+                 (tok (string-trim '(#\Space #\Tab) (subseq options-string start end))))
+            (when (> (length tok) 0)
+              (cond
+                ((string= tok "defaults")   nil)
+                ((string= tok "auto")       nil)
+                ((string= tok "rw")         (setf flags (logandc2 flags +ms-rdonly+)))
+                ((string= tok "ro")         (setf flags (logior flags +ms-rdonly+)))
+                ((string= tok "nosuid")     (setf flags (logior flags +ms-nosuid+)))
+                ((string= tok "nodev")      (setf flags (logior flags +ms-nodev+)))
+                ((string= tok "noexec")     (setf flags (logior flags +ms-noexec+)))
+                ((string= tok "noatime")    (setf flags (logior flags +ms-noatime+)))
+                ((string= tok "nodiratime") (setf flags (logior flags +ms-nodiratime+)))
+                ((string= tok "relatime")   (setf flags (logior flags +ms-relatime+)))
+                ((string= tok "noauto")     (setf noauto t))
+                ((string= tok "nofail")     (setf nofail t))
+                (t                          (push tok fs-opts))))
+            (setf start (1+ end))))))
+    (let ((data (when fs-opts
+                  (format nil "~{~A~^,~}" (nreverse fs-opts)))))
+      (values flags data noauto nofail))))
+
+(defun parse-fstab (text)
+  "Parse /etc/fstab TEXT into a list of (:source :target :fstype :options) plists."
+  (let ((entries '()))
+    (with-input-from-string (in text)
+      (loop for line = (read-line in nil nil)
+            while line do
+              (let ((trimmed (string-trim '(#\Space #\Tab #\Return) line)))
+                (when (and (> (length trimmed) 0)
+                           (char/= (char trimmed 0) #\#))
+                  (let ((fields '()) (i 0) (n (length trimmed)))
+                    (loop while (< i n) do
+                      (loop while (and (< i n) (member (char trimmed i) '(#\Space #\Tab)))
+                            do (incf i))
+                      (let ((start i))
+                        (loop while (and (< i n) (not (member (char trimmed i) '(#\Space #\Tab))))
+                              do (incf i))
+                        (when (> i start)
+                          (push (subseq trimmed start i) fields))))
+                    (setf fields (nreverse fields))
+                    (when (>= (length fields) 3)
+                      (push (list :source  (first fields)
+                                  :target  (second fields)
+                                  :fstype  (third fields)
+                                  :options (or (fourth fields) "defaults"))
+                            entries)))))))
+    (nreverse entries)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Early PID 1 filesystem & host setup

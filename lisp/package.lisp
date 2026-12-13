@@ -79,6 +79,9 @@
    #:read-proc-mounts
    #:mountpoint-entry
    #:mount-option-present-p
+   #:parse-mount-options
+   #:parse-fstab
+   #:mount-fstab
    #:ensure-mount
    #:ensure-root-rw
    #:remount-root-ro

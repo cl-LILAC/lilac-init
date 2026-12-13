@@ -734,16 +734,19 @@ instead of panicking the kernel."
         (let* ((probed-fs (or forced-fstype
                               (let ((head (ignore-errors (%read-file-octets root-dev 66048))))
                                 (and head (detect-filesystem-type head)))
-                              "ext4"))
-               (flags (if rw-p 0 +ms-rdonly+)))
-          (record-log :info :initrd
-                      (format nil "Mounting root ~A (~A, ~A) onto /sysroot"
-                              root-dev probed-fs root-desc))
-          (let ((res (ensure-mount root-dev "/sysroot" probed-fs flags rootflags)))
-            (when (eq res :failed)
-              (%initrd-recovery-shell cmdline
-                                      (format nil "Failed to mount ~A (~A) onto /sysroot"
-                                              root-dev probed-fs))))
+                              "ext4")))
+          (multiple-value-bind (opt-flags opt-data) (parse-mount-options rootflags)
+            (let ((flags (if rw-p
+                             (logandc2 opt-flags +ms-rdonly+)
+                             (logior opt-flags +ms-rdonly+))))
+              (record-log :info :initrd
+                          (format nil "Mounting root ~A (~A, ~A, data=~A) onto /sysroot"
+                                  root-dev probed-fs root-desc (or opt-data "none")))
+              (let ((res (ensure-mount root-dev "/sysroot" probed-fs flags opt-data)))
+                (when (eq res :failed)
+                  (%initrd-recovery-shell cmdline
+                                          (format nil "Failed to mount ~A (~A) onto /sysroot"
+                                                  root-dev probed-fs)))))))
           ;; 5. Verify target init & switch_root as PID 1
           (let ((full-init (concatenate 'string "/sysroot" real-init)))
             (unless (probe-file full-init)
@@ -757,4 +760,44 @@ instead of panicking the kernel."
             (handler-case
                 (%exec-switch-root *switch-root-helper-path* "/sysroot" real-init)
               (error (c)
-                (%initrd-recovery-shell cmdline (princ-to-string c))))))))))
+                (%initrd-recovery-shell cmdline (princ-to-string c)))))))))
+
+(defun %resolve-fstab-source (source)
+  "Resolve PARTUUID=... or direct /dev/... / virtual source for mount-fstab."
+  (cond
+    ((and (stringp source)
+          (>= (length source) 9)
+          (string-equal source "PARTUUID=" :end1 9))
+     (%scan-gpt-for-root :partuuid (subseq source 9)))
+    (t source)))
+
+(defun mount-fstab (&optional (path "/etc/fstab"))
+  "Mount non-root, non-swap, non-noauto entries from /etc/fstab (e.g. btrfs @home, @var-log, @lilac-generations, /efi).
+Returns number of newly mounted filesystems."
+  (unless (probe-file path)
+    (return-from mount-fstab 0))
+  (let* ((text (handler-case
+                   (with-open-file (in path :direction :input)
+                     (let ((s (make-string-output-stream)))
+                       (loop for l = (read-line in nil nil) while l do (write-line l s))
+                       (get-output-stream-string s)))
+                 (error () "")))
+         (entries (parse-fstab text))
+         (mounted 0))
+    (dolist (ent entries mounted)
+      (let ((target (getf ent :target))
+            (fstype (getf ent :fstype))
+            (source (getf ent :source))
+            (options (getf ent :options)))
+        (unless (or (string= target "/")
+                    (string= target "none")
+                    (string= fstype "swap"))
+          (multiple-value-bind (flags data noauto nofail) (parse-mount-options options)
+            (declare (ignore nofail))
+            (unless noauto
+              (let ((dev (%resolve-fstab-source source)))
+                (if dev
+                    (when (eq (ensure-mount dev target fstype flags data) :mounted)
+                      (incf mounted))
+                    (record-log :warn :init
+                                (format nil "fstab source not found for ~A: ~A" target source)))))))))))

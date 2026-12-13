@@ -914,5 +914,25 @@
       (ignore-errors (delete-file tmp-in))
       (ignore-errors (delete-file tmp-zst)))))
 
+(multiple-value-bind (flags data noauto nofail)
+    (parse-mount-options "subvol=@root,compress=zstd:1,noatime,ro,nosuid")
+  (check "parse-mount-options separates VFS flags from btrfs fs data cleanly"
+         (and (= flags (logior cl-init::+ms-noatime+ cl-init::+ms-rdonly+ cl-init::+ms-nosuid+))
+              (string= data "subvol=@root,compress=zstd:1")
+              (null noauto)
+              (null nofail))))
+
+(let ((entries (parse-fstab
+                (format nil "# LILAC fstab~%~
+                             PARTUUID=11111111-2222-3333-4444-555555555555 / btrfs subvol=@root,compress=zstd:1,noatime 0 0~%~
+                             PARTUUID=11111111-2222-3333-4444-555555555555 /home btrfs subvol=@home,noatime 0 0~%~
+                             PARTUUID=aaaa-bbbb /efi vfat umask=0077,noauto 0 2~%"))))
+  (check "parse-fstab parses btrfs subvolumes and vfat entries ignoring comments"
+         (and (= (length entries) 3)
+              (string= (getf (second entries) :target) "/home")
+              (string= (getf (second entries) :fstype) "btrfs")
+              (string= (getf (second entries) :options) "subvol=@home,noatime")
+              (nth-value 2 (parse-mount-options (getf (third entries) :options))))))
+
 (format t "~&Results: ~D passed, ~D failed.~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))
