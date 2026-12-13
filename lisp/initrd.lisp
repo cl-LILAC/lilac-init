@@ -1,0 +1,760 @@
+(in-package #:cl-init)
+
+;;; ---------------------------------------------------------------------------
+;;; Early-boot Initramfs Mode (lilac-init --initrd / /init)
+;;;
+;;; Replaces systemd-based initrds with pure Common Lisp + C11 switch_root:
+;;;   1. Mount /proc, /sys, /dev (devtmpfs)
+;;;   2. Load required kernel modules (.ko / .ko.zst via libzstd + SYS_init_module)
+;;;      matched from /sys/devices/**/modalias + modules.alias + modules.dep
+;;;   3. Discover root block device from /proc/cmdline (root=/dev/...,
+;;;      root=PARTUUID=...) or Discoverable Partitions Spec (GPT root type GUID),
+;;;      waiting boundedly via NETLINK_KOBJECT_UEVENT
+;;;   4. Probe filesystem magic / rootfstype and mount onto /sysroot
+;;;   5. Exec lilac-switch-root as PID 1 -> real-root /usr/local/bin/cl-init
+;;;   6. On failure: enter resilient serial/control recovery supervisor instead
+;;;      of kernel panic.
+;;; ---------------------------------------------------------------------------
+
+(defparameter *initrd-marker-path* "/etc/lilac/initrd-mode"
+  "Marker file placed inside lilac-init initramfs archives to trigger initrd mode.")
+
+(defparameter *switch-root-helper-path* "/usr/local/libexec/lilac-switch-root"
+  "Path to the C11 switch_root helper inside the initramfs.")
+
+(defparameter *initrd-default-root-timeout* 15.0
+  "Default seconds to wait for the root block device to appear.")
+
+;; Linux Discoverable Partitions Specification (DPS) root partition type GUIDs
+(defparameter *dps-root-type-guids*
+  '((:x86-64 . "4f68bce3-e8cd-4db1-96e7-fbcaf984b709")
+    (:arm64  . "b921b045-1df0-41c3-af44-4c6f280d3fae")
+    (:x86    . "44479540-f297-41b2-9af7-d131d5f0458a")
+    (:riscv  . "72ec70a6-cf74-40e6-bd49-4bda08e8f224"))
+  "Architecture -> lowercase GPT root partition type GUID.")
+
+(defun host-dps-root-type-guid ()
+  "Return the DPS Linux root partition type GUID for the current CPU architecture."
+  (cdr (assoc #+x86-64 :x86-64
+              #+arm64  :arm64
+              #+(and x86 (not x86-64)) :x86
+              #+riscv  :riscv
+              #-(or x86-64 arm64 x86 riscv) :x86-64
+              *dps-root-type-guids*)))
+
+(defun initramfs-mode-p (&optional (marker-path *initrd-marker-path*))
+  "Return T when running inside a lilac-init initramfs."
+  (not (null (probe-file marker-path))))
+
+;;; ---------------------------------------------------------------------------
+;;; Low-level Alien Bindings: libzstd streaming decompress, init_module, execv
+;;; ---------------------------------------------------------------------------
+
+(defconstant +sys-init-module+
+  #+x86-64 175
+  #+arm64  105
+  #+(and x86 (not x86-64)) 128
+  #+riscv  105
+  #-(or x86-64 arm64 x86 riscv) 175)
+
+(sb-alien:define-alien-type zstd-in-buffer
+    (sb-alien:struct zstd-in-buffer
+      (src  (* sb-alien:unsigned-char))
+      (size sb-alien:unsigned-long)
+      (pos  sb-alien:unsigned-long)))
+
+(sb-alien:define-alien-type zstd-out-buffer
+    (sb-alien:struct zstd-out-buffer
+      (dst  (* sb-alien:unsigned-char))
+      (size sb-alien:unsigned-long)
+      (pos  sb-alien:unsigned-long)))
+
+(sb-alien:define-alien-routine ("ZSTD_createDStream" %zstd-create-dstream)
+    (* t))
+
+(sb-alien:define-alien-routine ("ZSTD_freeDStream" %zstd-free-dstream)
+    sb-alien:unsigned-long
+  (zds (* t)))
+
+(sb-alien:define-alien-routine ("ZSTD_decompressStream" %zstd-decompress-stream)
+    sb-alien:unsigned-long
+  (zds (* t))
+  (output (* zstd-out-buffer))
+  (input  (* zstd-in-buffer)))
+
+(sb-alien:define-alien-routine ("ZSTD_isError" %zstd-is-error)
+    sb-alien:unsigned-int
+  (code sb-alien:unsigned-long))
+
+(sb-alien:define-alien-routine ("ZSTD_getErrorName" %zstd-get-error-name)
+    sb-alien:c-string
+  (code sb-alien:unsigned-long))
+
+(sb-alien:define-alien-routine ("syscall" %c-syscall-init-module) sb-alien:long
+  (number sb-alien:long)
+  (module-image (* sb-alien:unsigned-char))
+  (len sb-alien:unsigned-long)
+  (param-values sb-alien:c-string))
+
+(sb-alien:define-alien-routine ("execv" %c-execv) sb-alien:int
+  (path sb-alien:c-string)
+  (argv (* sb-alien:c-string)))
+
+(defun %zstd-magic-p (octets)
+  (and (>= (length octets) 4)
+       (= (aref octets 0) #x28)
+       (= (aref octets 1) #xB5)
+       (= (aref octets 2) #x2F)
+       (= (aref octets 3) #xFD)))
+
+(defun zstd-decompress-octets (octets)
+  "Decompress a Zstandard-compressed (unsigned-byte 8) vector using libzstd.
+If OCTETS does not start with the Zstandard frame magic, returns OCTETS unchanged."
+  (check-type octets (simple-array (unsigned-byte 8) (*)))
+  (unless (%zstd-magic-p octets)
+    (return-from zstd-decompress-octets octets))
+  (let ((dstream (%zstd-create-dstream)))
+    (when (sb-alien:null-alien dstream)
+      (error "ZSTD_createDStream returned NULL"))
+    (let* ((in-len (length octets))
+           (chunk-size 65536)
+           (chunks '())
+           (total-out 0)
+           (in-buf-mem (sb-alien:make-alien sb-alien:unsigned-char (max 1 in-len)))
+           (out-buf-mem (sb-alien:make-alien sb-alien:unsigned-char chunk-size)))
+      (unwind-protect
+           (progn
+             (loop for i below in-len do
+               (setf (sb-alien:deref in-buf-mem i) (aref octets i)))
+             (sb-alien:with-alien ((zin zstd-in-buffer)
+                                   (zout zstd-out-buffer))
+               (setf (sb-alien:slot zin 'src)  in-buf-mem
+                     (sb-alien:slot zin 'size) in-len
+                     (sb-alien:slot zin 'pos)  0)
+               (loop
+                 (setf (sb-alien:slot zout 'dst)  out-buf-mem
+                       (sb-alien:slot zout 'size) chunk-size
+                       (sb-alien:slot zout 'pos)  0)
+                 (let ((ret (%zstd-decompress-stream dstream
+                                                     (sb-alien:addr zout)
+                                                     (sb-alien:addr zin))))
+                   (unless (zerop (%zstd-is-error ret))
+                     (error "ZSTD_decompressStream failed: ~A"
+                            (%zstd-get-error-name ret)))
+                   (let ((produced (sb-alien:slot zout 'pos)))
+                     (when (> produced 0)
+                       (let ((vec (make-array produced :element-type '(unsigned-byte 8))))
+                         (loop for i below produced do
+                           (setf (aref vec i) (sb-alien:deref out-buf-mem i)))
+                         (push vec chunks)
+                         (incf total-out produced))))
+                   (when (and (zerop ret)
+                              (>= (sb-alien:slot zin 'pos) in-len))
+                     (return)))))
+             (let ((result (make-array total-out :element-type '(unsigned-byte 8)))
+                   (offset 0))
+               (dolist (c (nreverse chunks) result)
+                 (replace result c :start1 offset)
+                 (incf offset (length c)))))
+        (sb-alien:free-alien in-buf-mem)
+        (sb-alien:free-alien out-buf-mem)
+        (%zstd-free-dstream dstream)))))
+
+(defun %read-file-octets (path &optional max-bytes)
+  "Read up to MAX-BYTES (or entire file when NIL) from PATH into an (unsigned-byte 8) vector."
+  (with-open-file (in path :direction :input :element-type '(unsigned-byte 8))
+    (if max-bytes
+        (let* ((buf (make-array max-bytes :element-type '(unsigned-byte 8)))
+               (n (read-sequence buf in)))
+          (if (= n max-bytes) buf (subseq buf 0 n)))
+        (let* ((len (or (ignore-errors (file-length in)) 0)))
+          (if (> len 0)
+              (let* ((buf (make-array len :element-type '(unsigned-byte 8)))
+                     (n (read-sequence buf in)))
+                (if (= n len) buf (subseq buf 0 n)))
+              ;; Fallback for special files without seekable length
+              (let ((chunks '()) (total 0))
+                (loop
+                  (let* ((buf (make-array 16384 :element-type '(unsigned-byte 8)))
+                         (n (read-sequence buf in)))
+                    (when (zerop n) (return))
+                    (push (if (= n 16384) buf (subseq buf 0 n)) chunks)
+                    (incf total n)))
+                (let ((out (make-array total :element-type '(unsigned-byte 8)))
+                      (off 0))
+                  (dolist (c (nreverse chunks) out)
+                    (replace out c :start1 off)
+                    (incf off (length c))))))))))
+
+(defun %read-trimmed-file (path)
+  (handler-case
+      (with-open-file (in path :direction :input)
+        (let ((line (read-line in nil "")))
+          (string-trim '(#\Space #\Tab #\Newline #\Return) line)))
+    (error () nil)))
+
+;;; ---------------------------------------------------------------------------
+;;; Pure-Lisp GPT Partition Table Parser & Filesystem Magic Probe
+;;; ---------------------------------------------------------------------------
+
+(defun %u16-le (bytes off)
+  (logior (aref bytes off)
+          (ash (aref bytes (+ off 1)) 8)))
+
+(defun %u32-le (bytes off)
+  (logior (aref bytes off)
+          (ash (aref bytes (+ off 1)) 8)
+          (ash (aref bytes (+ off 2)) 16)
+          (ash (aref bytes (+ off 3)) 24)))
+
+(defun %u64-le (bytes off)
+  (logior (%u32-le bytes off)
+          (ash (%u32-le bytes (+ off 4)) 32)))
+
+(defun format-gpt-guid (bytes &optional (offset 0))
+  "Format a 16-byte mixed-endian GPT GUID at OFFSET in BYTES as lowercase canonical UUID string."
+  (string-downcase
+   (format nil "~2,'0x~2,'0x~2,'0x~2,'0x-~2,'0x~2,'0x-~2,'0x~2,'0x-~2,'0x~2,'0x-~2,'0x~2,'0x~2,'0x~2,'0x~2,'0x~2,'0x"
+           (aref bytes (+ offset 3)) (aref bytes (+ offset 2))
+           (aref bytes (+ offset 1)) (aref bytes (+ offset 0))
+           (aref bytes (+ offset 5)) (aref bytes (+ offset 4))
+           (aref bytes (+ offset 7)) (aref bytes (+ offset 6))
+           (aref bytes (+ offset 8)) (aref bytes (+ offset 9))
+           (aref bytes (+ offset 10)) (aref bytes (+ offset 11))
+           (aref bytes (+ offset 12)) (aref bytes (+ offset 13))
+           (aref bytes (+ offset 14)) (aref bytes (+ offset 15)))))
+
+(defun %guid-zero-p (bytes offset)
+  (loop for i from offset below (+ offset 16)
+        always (zerop (aref bytes i))))
+
+(defun %decode-gpt-utf16le-name (bytes offset max-bytes)
+  (with-output-to-string (out)
+    (loop for i from 0 below max-bytes by 2
+          for ch = (%u16-le bytes (+ offset i))
+          until (zerop ch)
+          do (when (and (>= ch 32) (< ch 127))
+               (write-char (code-char ch) out)))))
+
+(defun parse-gpt-table (bytes &key (sector-size 512))
+  "Parse GPT header and partition entries from raw disk head BYTES (at least 34 sectors).
+Returns a list of plists (:index :type-guid :part-guid :first-lba :last-lba :name), or NIL."
+  (let ((hdr-off sector-size))
+    (when (< (length bytes) (+ hdr-off 92))
+      (return-from parse-gpt-table nil))
+    ;; Verify "EFI PART" signature
+    (let ((sig #(#x45 #x46 #x49 #x20 #x50 #x41 #x52 #x54)))
+      (unless (loop for i below 8 always (= (aref bytes (+ hdr-off i)) (aref sig i)))
+        (return-from parse-gpt-table nil)))
+    (let* ((part-lba (%u64-le bytes (+ hdr-off 72)))
+           (num-entries (min 256 (%u32-le bytes (+ hdr-off 80))))
+           (entry-size (%u32-le bytes (+ hdr-off 84)))
+           (entries-off (* part-lba sector-size))
+           (results '()))
+      (when (or (< entry-size 128) (> entry-size 1024))
+        (return-from parse-gpt-table nil))
+      (loop for i below num-entries
+            for off = (+ entries-off (* i entry-size))
+            while (<= (+ off 128) (length bytes))
+            do (unless (%guid-zero-p bytes off)
+                 (push (list :index     (1+ i)
+                             :type-guid (format-gpt-guid bytes off)
+                             :part-guid (format-gpt-guid bytes (+ off 16))
+                             :first-lba (%u64-le bytes (+ off 32))
+                             :last-lba  (%u64-le bytes (+ off 40))
+                             :name      (%decode-gpt-utf16le-name bytes (+ off 56) 72))
+                       results)))
+      (nreverse results))))
+
+(defun detect-filesystem-type (bytes)
+  "Probe common Linux filesystem superblock magic from partition head BYTES."
+  (cond
+    ;; ext2/3/4: 0xEF53 little-endian at offset 1024 + 56 = 1080
+    ((and (>= (length bytes) 1082)
+          (= (aref bytes 1080) #x53)
+          (= (aref bytes 1081) #xEF))
+     "ext4")
+    ;; btrfs: "_BHRfS_M" at offset 65536 + 64 = 65600
+    ((and (>= (length bytes) 65608)
+          (loop for i below 8
+                for c across "_BHRfS_M"
+                always (= (aref bytes (+ 65600 i)) (char-code c))))
+     "btrfs")
+    ;; xfs: "XFSB" at offset 0
+    ((and (>= (length bytes) 4)
+          (= (aref bytes 0) (char-code #\X))
+          (= (aref bytes 1) (char-code #\F))
+          (= (aref bytes 2) (char-code #\S))
+          (= (aref bytes 3) (char-code #\B)))
+     "xfs")
+    ;; squashfs: "hsqs" at offset 0
+    ((and (>= (length bytes) 4)
+          (= (aref bytes 0) (char-code #\h))
+          (= (aref bytes 1) (char-code #\s))
+          (= (aref bytes 2) (char-code #\q))
+          (= (aref bytes 3) (char-code #\s)))
+     "squashfs")
+    (t nil)))
+
+(defun partition-device-name (disk-name part-index)
+  "Format Linux block partition device name for DISK-NAME and 1-based PART-INDEX.
+Disks ending in a digit (nvme0n1, mmcblk0, loop0) use 'pN'; others (vda, sda) use 'N'."
+  (let* ((len (length disk-name))
+         (last-ch (and (> len 0) (char disk-name (1- len)))))
+    (if (and last-ch (digit-char-p last-ch))
+        (format nil "~Ap~D" disk-name part-index)
+        (format nil "~A~D" disk-name part-index))))
+
+;;; ---------------------------------------------------------------------------
+;;; Pure-Lisp Kernel Module Metadata (modules.dep, modules.alias, globbing)
+;;; ---------------------------------------------------------------------------
+
+(defun normalize-module-name (name)
+  "Normalize kernel module name (strip path/.ko/.zst, convert '-' to '_')."
+  (let* ((slash (position #\/ name :from-end t))
+         (base (if slash (subseq name (1+ slash)) name)))
+    (dolist (suffix '(".ko.zst" ".ko.xz" ".ko.gz" ".ko"))
+      (let ((slen (length suffix)))
+        (when (and (>= (length base) slen)
+                   (string= base suffix :start1 (- (length base) slen)))
+          (setf base (subseq base 0 (- (length base) slen))))))
+    (substitute #\_ #\- base)))
+
+(defun parse-modules-dep (text)
+  "Parse modules.dep TEXT into (VALUES path-deps-table name-to-path-table).
+PATH-DEPS-TABLE maps rel-path -> list of dependency rel-paths.
+NAME-TO-PATH-TABLE maps normalized module name -> rel-path."
+  (let ((path-deps (make-hash-table :test #'equal))
+        (name-map  (make-hash-table :test #'equal)))
+    (with-input-from-string (in text)
+      (loop for line = (read-line in nil nil)
+            while line do
+              (let ((colon (position #\: line)))
+                (when colon
+                  (let* ((rel (string-trim '(#\Space #\Tab #\Return) (subseq line 0 colon)))
+                         (rest-str (string-trim '(#\Space #\Tab #\Return) (subseq line (1+ colon))))
+                         (deps '()))
+                    (when (> (length rel) 0)
+                      (let ((i 0) (n (length rest-str)))
+                        (loop while (< i n) do
+                          (loop while (and (< i n) (member (char rest-str i) '(#\Space #\Tab)))
+                                do (incf i))
+                          (let ((start i))
+                            (loop while (and (< i n) (not (member (char rest-str i) '(#\Space #\Tab))))
+                                  do (incf i))
+                            (when (> i start)
+                              (push (subseq rest-str start i) deps)))))
+                      (setf (gethash rel path-deps) (nreverse deps))
+                      (setf (gethash (normalize-module-name rel) name-map) rel)))))))
+    (values path-deps name-map)))
+
+(defun glob-match-p (pattern str)
+  "Match Linux modalias glob PATTERN (supporting '*' and '?') against STR."
+  (let ((plen (length pattern))
+        (slen (length str))
+        (pidx 0)
+        (sidx 0)
+        (star-p nil)
+        (star-s 0))
+    (loop
+      (cond
+        ((and (= pidx plen) (= sidx slen))
+         (return t))
+        ((and (< pidx plen) (< sidx slen)
+              (or (char= (char pattern pidx) #\?)
+                  (char= (char pattern pidx) (char str sidx))))
+         (incf pidx)
+         (incf sidx))
+        ((and (< pidx plen) (char= (char pattern pidx) #\*))
+         (setf star-p pidx
+               star-s sidx)
+         (incf pidx))
+        (star-p
+         (incf star-s)
+         (if (> star-s slen)
+             (return nil)
+             (setf sidx star-s
+                   pidx (1+ star-p))))
+        (t
+         (return (and (= pidx plen) (= sidx slen))))))))
+
+(defun parse-modules-alias (text &optional allowed-names-table)
+  "Parse modules.alias TEXT into a list of (PATTERN . NORMALIZED-MODNAME).
+When ALLOWED-NAMES-TABLE (hash-table) is supplied, retains only aliases for present modules."
+  (let ((aliases '()))
+    (with-input-from-string (in text)
+      (loop for line = (read-line in nil nil)
+            while line do
+              (when (and (>= (length line) 6)
+                         (string= line "alias " :end1 6))
+                (let* ((rest (string-trim '(#\Space #\Tab #\Return) (subseq line 6)))
+                       (sp (position #\Space rest)))
+                  (when sp
+                    (let* ((pat (subseq rest 0 sp))
+                           (mod (normalize-module-name
+                                 (string-trim '(#\Space #\Tab) (subseq rest (1+ sp))))))
+                      (when (and (> (length pat) 0)
+                                 (> (length mod) 0)
+                                 (or (null allowed-names-table)
+                                     (gethash mod allowed-names-table)))
+                        (push (cons pat mod) aliases))))))))
+    (nreverse aliases)))
+
+(defun resolve-module-load-order (module-name path-deps name-map)
+  "Return dependency-first list of relative module paths needed to load MODULE-NAME."
+  (let* ((norm (normalize-module-name module-name))
+         (root-path (or (gethash norm name-map)
+                        (and (gethash module-name path-deps) module-name)))
+         (visited (make-hash-table :test #'equal))
+         (order '()))
+    (when root-path
+      (labels ((visit (rel)
+                 (unless (gethash rel visited)
+                   (setf (gethash rel visited) t)
+                   (dolist (dep (gethash rel path-deps))
+                     (visit dep))
+                   (push rel order))))
+        (visit root-path)))
+    (nreverse order)))
+
+;;; ---------------------------------------------------------------------------
+;;; Live Initramfs Operations: Module Loading, Root Discovery, Switch-Root
+;;; ---------------------------------------------------------------------------
+
+(defun %find-modules-root ()
+  "Locate /usr/lib/modules/<kver> (or /lib/modules/<kver>) inside the initramfs."
+  (let ((kver (%read-trimmed-file "/proc/sys/kernel/osrelease")))
+    (when (and kver (> (length kver) 0))
+      (dolist (base '("/usr/lib/modules/" "/lib/modules/"))
+        (let ((cand (concatenate 'string base kver)))
+          (when (probe-file (concatenate 'string cand "/modules.dep"))
+            (return-from %find-modules-root cand)))))
+    nil))
+
+(defun %list-dir-names (dir-path)
+  "List bare entry names inside DIR-PATH (excluding '.' and '..') using POSIX opendir."
+  (handler-case
+      (let ((d (sb-posix:opendir dir-path))
+            (names '()))
+        (unwind-protect
+             (loop for ent = (sb-posix:readdir d)
+                   until (sb-alien:null-alien ent)
+                   do (let ((name (sb-posix:dirent-name ent)))
+                        (unless (or (string= name ".") (string= name ".."))
+                          (push name names))))
+          (sb-posix:closedir d))
+        (nreverse names))
+    (error () nil)))
+
+(defun %collect-present-modules (mod-root path-deps)
+  "Return a hash table of normalized module names whose .ko* files actually exist on disk."
+  (let ((present (make-hash-table :test #'equal)))
+    (maphash (lambda (rel deps)
+               (declare (ignore deps))
+               (when (probe-file (concatenate 'string mod-root "/" rel))
+                 (setf (gethash (normalize-module-name rel) present) rel)))
+             path-deps)
+    present))
+
+(defun %collect-sysfs-modaliases (&optional (root "/sys/devices") (max-depth 7))
+  "Walk /sys/devices up to MAX-DEPTH collecting unique modalias strings."
+  (let ((seen (make-hash-table :test #'equal))
+        (out '()))
+    (labels ((walk (dir depth)
+               (when (<= depth max-depth)
+                 (dolist (name (%list-dir-names dir))
+                   (let ((full (concatenate 'string dir "/" name)))
+                     (cond
+                       ((string= name "modalias")
+                        (let ((val (%read-trimmed-file full)))
+                          (when (and val (> (length val) 0) (not (gethash val seen)))
+                            (setf (gethash val seen) t)
+                            (push val out))))
+                       ((not (member name '("subsystem" "driver" "firmware_node" "power" "iommu" "iommu_group")
+                                     :test #'string=))
+                        (let ((st (ignore-errors (sb-posix:lstat full))))
+                          (when (and st (sb-posix:s-isdir (sb-posix:stat-mode st)))
+                            (walk full (1+ depth)))))))))))
+      (walk root 0))
+    (nreverse out)))
+
+(defun %insmod-file (full-path loaded-set)
+  "Decompress FULL-PATH if .zst and load into kernel via SYS_init_module."
+  (when (gethash full-path loaded-set)
+    (return-from %insmod-file :already-loaded))
+  (unless (probe-file full-path)
+    (return-from %insmod-file :missing))
+  (handler-case
+      (let* ((raw (%read-file-octets full-path))
+             (image (zstd-decompress-octets raw))
+             (len (length image))
+             (buf (sb-alien:make-alien sb-alien:unsigned-char (max 1 len))))
+        (unwind-protect
+             (progn
+               (loop for i below len do
+                 (setf (sb-alien:deref buf i) (aref image i)))
+               (let ((rc (%c-syscall-init-module +sys-init-module+ buf len "")))
+                 (cond
+                   ((zerop rc)
+                    (setf (gethash full-path loaded-set) t)
+                    :loaded)
+                   ((eql (%errno) sb-posix:eexist)
+                    (setf (gethash full-path loaded-set) t)
+                    :already-loaded)
+                   (t
+                    (record-log :warn :initrd
+                                (format nil "init_module(~A) failed: errno=~D"
+                                        full-path (%errno)))
+                    :failed))))
+          (sb-alien:free-alien buf)))
+    (error (c)
+      (record-log :warn :initrd
+                  (format nil "Failed loading module ~A: ~A" full-path c))
+      :error)))
+
+(defun load-initrd-modules (&key extra-modules loaded-set)
+  "Load present initramfs modules matching /sys/devices modalias plus EXTRA-MODULES.
+Returns (VALUES loaded-count loaded-set)."
+  (let* ((loaded (or loaded-set (make-hash-table :test #'equal)))
+         (mod-root (%find-modules-root))
+         (count 0))
+    (unless mod-root
+      (return-from load-initrd-modules (values 0 loaded)))
+    (let* ((dep-text (with-open-file (in (concatenate 'string mod-root "/modules.dep"))
+                       (let ((s (make-string-output-stream)))
+                         (loop for l = (read-line in nil nil) while l do (write-line l s))
+                         (get-output-stream-string s))))
+           (alias-path (concatenate 'string mod-root "/modules.alias"))
+           (alias-text (when (probe-file alias-path)
+                         (with-open-file (in alias-path)
+                           (let ((s (make-string-output-stream)))
+                             (loop for l = (read-line in nil nil) while l do (write-line l s))
+                             (get-output-stream-string s))))))
+      (multiple-value-bind (path-deps name-map) (parse-modules-dep dep-text)
+        (let* ((present (%collect-present-modules mod-root path-deps))
+               (aliases (when alias-text (parse-modules-alias alias-text present)))
+               (wanted '())
+               (wanted-set (make-hash-table :test #'equal)))
+          (flet ((want (mod)
+                   (let ((norm (normalize-module-name mod)))
+                     (when (and (gethash norm present) (not (gethash norm wanted-set)))
+                       (setf (gethash norm wanted-set) t)
+                       (push norm wanted)))))
+            ;; 1. Explicit + common boot filesystem modules
+            (dolist (m extra-modules) (want m))
+            (dolist (fs '("ext4" "btrfs" "xfs" "vfat" "crc32c_generic" "crc32c_intel"
+                          "nls_utf8" "nls_cp437" "nls_iso8859_1"
+                          "virtio_pci" "virtio_blk" "nvme" "mmc_block" "ahci" "sd_mod"))
+              (want fs))
+            ;; 2. Hardware modalias matching
+            (when aliases
+              (dolist (ma (%collect-sysfs-modaliases))
+                (dolist (pair aliases)
+                  (when (glob-match-p (car pair) ma)
+                    (want (cdr pair)))))))
+          ;; 3. Load in dependency order
+          (dolist (mod (nreverse wanted))
+            (dolist (rel (resolve-module-load-order mod path-deps name-map))
+              (let ((full (concatenate 'string mod-root "/" rel)))
+                (when (eq (%insmod-file full loaded) :loaded)
+                  (incf count))))))))
+    (values count loaded)))
+
+(defun %list-block-disks ()
+  "Return list of top-level non-loop/non-ram block disk names from /sys/block."
+  (let ((disks '()))
+    (dolist (name (%list-dir-names "/sys/block"))
+      (unless (or (and (>= (length name) 4) (string= name "loop" :end1 4))
+                  (and (>= (length name) 3) (string= name "ram" :end1 3))
+                  (and (>= (length name) 4) (string= name "zram" :end1 4)))
+        (push name disks)))
+    (sort disks #'string<)))
+
+(defun %scan-gpt-for-root (&key partuuid type-guid)
+  "Scan /sys/block disks for a GPT partition matching PARTUUID or TYPE-GUID.
+Returns (VALUES dev-path entry) or NIL."
+  (let ((want-part (and partuuid (string-downcase partuuid)))
+        (want-type (and type-guid (string-downcase type-guid))))
+    (dolist (disk (%list-block-disks))
+      (let ((dev (concatenate 'string "/dev/" disk)))
+        (when (probe-file dev)
+          (let* ((head (ignore-errors (%read-file-octets dev (* 34 512))))
+                 (entries (and head (parse-gpt-table head))))
+            (dolist (ent entries)
+              (when (or (and want-part (string= (getf ent :part-guid) want-part))
+                        (and (null want-part) want-type
+                             (string= (getf ent :type-guid) want-type)))
+                (let ((pnode (concatenate 'string "/dev/"
+                                          (partition-device-name disk (getf ent :index)))))
+                  (when (probe-file pnode)
+                    (return-from %scan-gpt-for-root (values pnode ent)))))))))))
+  nil)
+
+(defun discover-root-device (cmdline)
+  "Resolve the root block device path from parsed CMDLINE or GPT DPS root GUID.
+Returns (VALUES dev-path description) or NIL."
+  (let ((root-spec (cmdline-value cmdline "root")))
+    (cond
+      ((and (stringp root-spec)
+            (>= (length root-spec) 5)
+            (string= root-spec "/dev/" :end1 5))
+       (when (probe-file root-spec)
+         (values root-spec (format nil "cmdline root=~A" root-spec))))
+      ((and (stringp root-spec)
+            (>= (length root-spec) 9)
+            (string-equal root-spec "PARTUUID=" :end1 9))
+       (let ((guid (subseq root-spec 9)))
+         (multiple-value-bind (dev ent) (%scan-gpt-for-root :partuuid guid)
+           (when dev
+             (values dev (format nil "GPT PARTUUID=~A (~A)" guid (or (getf ent :name) "")))))))
+      (t
+       (let ((dps-guid (host-dps-root-type-guid)))
+         (multiple-value-bind (dev ent) (%scan-gpt-for-root :type-guid dps-guid)
+           (when dev
+             (values dev (format nil "GPT DPS root (~A, partuuid=~A)"
+                                 (or (getf ent :name) "root")
+                                 (getf ent :part-guid))))))))))
+
+(defun %parse-positive-float (str default)
+  (handler-case
+      (let* ((*read-eval* nil)
+             (val (read-from-string str)))
+        (if (and (numberp val) (> val 0)) (float val 1.0d0) default))
+    (error () default)))
+
+(defun %split-csv (str)
+  (when (and (stringp str) (> (length str) 0))
+    (let ((parts '()) (start 0) (len (length str)))
+      (loop for i from 0 to len do
+        (when (or (= i len) (char= (char str i) #\,))
+          (let ((seg (string-trim '(#\Space #\Tab) (subseq str start i))))
+            (when (> (length seg) 0) (push seg parts)))
+          (setf start (1+ i))))
+      (nreverse parts))))
+
+(defun %exec-switch-root (helper-path newroot real-init)
+  "Replace current PID 1 process with HELPER-PATH NEWROOT REAL-INIT via execv(2)."
+  (let ((argv (sb-alien:make-alien sb-alien:c-string 4)))
+    (setf (sb-alien:deref argv 0) helper-path
+          (sb-alien:deref argv 1) newroot
+          (sb-alien:deref argv 2) real-init
+          (sb-alien:deref argv 3) nil)
+    (%c-execv helper-path argv)
+    ;; execv only returns on error
+    (error "execv(~A ~A ~A) failed: errno=~D" helper-path newroot real-init (%errno))))
+
+(defun %initrd-open-console ()
+  (or (ignore-errors
+        (open "/dev/console" :direction :output :if-exists :append :if-does-not-exist nil))
+      *standard-output*))
+
+(defun %initrd-detect-control-dev (cmdline)
+  (or (cmdline-value cmdline "lilac.control_dev")
+      (when (probe-file "/dev/virtio-ports/org.lilac.control")
+        "/dev/virtio-ports/org.lilac.control")))
+
+(defun %initrd-recovery-shell (cmdline reason)
+  "On unrecoverable initrd failure, run a resilient control server on ttyS1/virtio-serial
+instead of panicking the kernel."
+  (record-log :error :initrd
+              (format nil "Entering initrd recovery mode: ~A" reason)
+              :data (list :reason reason :disks (%list-block-disks)))
+  (let* ((ctrl-dev (%initrd-detect-control-dev cmdline))
+         (srv (ignore-errors (start-control-server "/run/cl-init/control.sock")))
+         (sup (make-supervisor :socket-server srv :tick-seconds 0.2 :reap-orphans-p t)))
+    (setf *supervisor* sup)
+    (when (and srv ctrl-dev)
+      (attach-control-serial srv ctrl-dev))
+    (record-log :warn :initrd
+                (format nil "LILAC initrd recovery active (disks=~S control-dev=~A)"
+                        (%list-block-disks) (or ctrl-dev "none")))
+    (let ((action
+            (loop
+              (let ((act (handler-case (run-supervisor sup)
+                           (error (c)
+                             (record-log :error :initrd (format nil "Recovery error: ~A" c))
+                             (sleep 0.5)
+                             nil))))
+                (when act (return act))))))
+      (execute-power-action (or action :reboot) :pid 1))))
+
+(defun boot-initrd ()
+  "Run lilac-init as Linux initramfs /init (PID 1), mount /sysroot, and switch_root."
+  (sb-ext:disable-debugger)
+  (setf *boot-monotonic-seconds* (%monotonic-seconds))
+  ;; 1. Mount core virtual filesystems before opening /dev/console or /proc/cmdline
+  (ensure-mount "proc"     "/proc" "proc"     (logior +ms-nosuid+ +ms-noexec+ +ms-nodev+))
+  (ensure-mount "sysfs"    "/sys"  "sysfs"    (logior +ms-nosuid+ +ms-noexec+ +ms-nodev+))
+  (ensure-mount "devtmpfs" "/dev"  "devtmpfs" +ms-nosuid+ "mode=0755")
+  (ensure-mount "tmpfs"    "/run"  "tmpfs"    (logior +ms-nosuid+ +ms-nodev+) "mode=0755")
+  (setf *console-log-stream* (%initrd-open-console))
+
+  (let* ((cmdline (read-kernel-cmdline))
+         (kver (or (%read-trimmed-file "/proc/sys/kernel/osrelease") "unknown"))
+         (timeout (%parse-positive-float
+                   (or (cmdline-value cmdline "lilac.root_timeout") "")
+                   *initrd-default-root-timeout*))
+         (extra-mods (%split-csv (cmdline-value cmdline "lilac.initrd_modules")))
+         (real-init (or (cmdline-value cmdline "lilac.real_init")
+                        (cmdline-value cmdline "init")
+                        "/usr/local/bin/cl-init"))
+         (forced-fstype (cmdline-value cmdline "rootfstype"))
+         (rootflags (cmdline-value cmdline "rootflags"))
+         (rw-p (not (null (assoc "rw" cmdline :test #'string=))))
+         (umon (open-uevent-monitor)))
+    (record-log :info :initrd
+                (format nil "LILAC cl-init initrd starting (kernel=~A arch=~A)"
+                        kver (machine-type)))
+    ;; 2. Load storage/bus/fs modules from initramfs
+    (multiple-value-bind (loaded-n loaded-set)
+        (load-initrd-modules :extra-modules extra-mods)
+      (record-log :info :initrd
+                  (format nil "Initrd loaded ~D kernel module(s)" loaded-n))
+      ;; 3. Wait for root block device using netlink uevents
+      (let ((deadline (+ (%monotonic-seconds) timeout))
+            (root-dev nil)
+            (root-desc nil))
+        (loop
+          (multiple-value-bind (dev desc) (discover-root-device cmdline)
+            (when dev
+              (setf root-dev dev root-desc desc)
+              (return)))
+          (when (>= (%monotonic-seconds) deadline)
+            (return))
+          (when (and umon (uevent-monitor-fd umon))
+            (let ((n (poll-uevent-monitor umon (lambda (ev) (declare (ignore ev))))))
+              (when (> n 0)
+                (load-initrd-modules :extra-modules extra-mods :loaded-set loaded-set))))
+          (sleep 0.05))
+        (ignore-errors (close-uevent-monitor umon))
+        (unless root-dev
+          (%initrd-recovery-shell cmdline
+                                  (format nil "Root block device not found within ~,1Fs" timeout)))
+        ;; 4. Probe filesystem type & mount /sysroot
+        (let* ((probed-fs (or forced-fstype
+                              (let ((head (ignore-errors (%read-file-octets root-dev 66048))))
+                                (and head (detect-filesystem-type head)))
+                              "ext4"))
+               (flags (if rw-p 0 +ms-rdonly+)))
+          (record-log :info :initrd
+                      (format nil "Mounting root ~A (~A, ~A) onto /sysroot"
+                              root-dev probed-fs root-desc))
+          (let ((res (ensure-mount root-dev "/sysroot" probed-fs flags rootflags)))
+            (when (eq res :failed)
+              (%initrd-recovery-shell cmdline
+                                      (format nil "Failed to mount ~A (~A) onto /sysroot"
+                                              root-dev probed-fs))))
+          ;; 5. Verify target init & switch_root as PID 1
+          (let ((full-init (concatenate 'string "/sysroot" real-init)))
+            (unless (probe-file full-init)
+              (%initrd-recovery-shell cmdline
+                                      (format nil "Target init missing on /sysroot: ~A" full-init)))
+            (record-log :info :initrd
+                        (format nil "Switching root -> /sysroot (~A) in ~,2Fs"
+                                real-init (- (%monotonic-seconds) *boot-monotonic-seconds*)))
+            (when *console-log-stream*
+              (ignore-errors (force-output *console-log-stream*)))
+            (handler-case
+                (%exec-switch-root *switch-root-helper-path* "/sysroot" real-init)
+              (error (c)
+                (%initrd-recovery-shell cmdline (princ-to-string c))))))))))

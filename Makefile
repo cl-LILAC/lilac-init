@@ -5,10 +5,11 @@ SBCL_HEAP_MB ?= 64
 BUILD_DIR    := build
 IMAGE        := $(BUILD_DIR)/cl-init
 SPAWN_BIN    := $(BUILD_DIR)/lilac-spawn
+SWITCH_BIN   := $(BUILD_DIR)/lilac-switch-root
 
-.PHONY: all test test-spawn build-spawn build-image clean
+.PHONY: all test test-spawn test-switch-root build-spawn build-switch-root build-image clean
 
-all: build-spawn build-image
+all: build-spawn build-switch-root build-image
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -17,10 +18,17 @@ build-spawn: | $(BUILD_DIR)
 	$(CC) $(CFLAGS) c/lilac_spawn.c -o "$(SPAWN_BIN).tmp"
 	mv -f "$(SPAWN_BIN).tmp" "$(SPAWN_BIN)"
 
+build-switch-root: | $(BUILD_DIR)
+	$(CC) $(CFLAGS) c/lilac_switch_root.c -o "$(SWITCH_BIN).tmp"
+	mv -f "$(SWITCH_BIN).tmp" "$(SWITCH_BIN)"
+
 test-spawn:
 	./tests/test-spawn.sh
 
-test: build-spawn
+test-switch-root: build-switch-root
+	./tests/test-switch-root.sh
+
+test: build-spawn build-switch-root
 	$(SBCL) --noinform --non-interactive --load tests/run-tests.lisp
 
 # Low-RAM friendly standalone executable core (compressed via zstd when supported).

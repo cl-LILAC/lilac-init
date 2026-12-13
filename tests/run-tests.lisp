@@ -792,5 +792,127 @@
       (sb-ext:run-program "/bin/rm" (list "-rf" tmp-dir) :wait t))
     (setf *supervisor* nil)))
 
+;;; ---------------------------------------------------------------------------
+;;; Initramfs / early-boot unit tests (GPT, FS magic, modules, glob, libzstd)
+;;; ---------------------------------------------------------------------------
+
+(let ((guid-bytes (make-array 16 :element-type '(unsigned-byte 8)
+                                 :initial-contents
+                                 '(#xE3 #xBC #x68 #x4F #xCD #xE8 #xB1 #x4D
+                                   #x96 #xE7 #xFB #xCA #xF9 #x84 #xB7 #x09))))
+  (check "format-gpt-guid decodes mixed-endian x86_64 DPS root GUID"
+         (string= (format-gpt-guid guid-bytes)
+                  "4f68bce3-e8cd-4db1-96e7-fbcaf984b709")))
+
+;; Synthetic 34-sector GPT disk image with ESP (index 1) + Linux x86_64 root (index 2)
+(let ((img (make-array (* 34 512) :element-type '(unsigned-byte 8) :initial-element 0)))
+  ;; LBA 1 header at offset 512: "EFI PART"
+  (loop for i below 8
+        for c across "EFI PART"
+        do (setf (aref img (+ 512 i)) (char-code c)))
+  ;; partition_entry_lba = 2 (at 512 + 72)
+  (setf (aref img (+ 512 72)) 2)
+  ;; num_entries = 4 (at 512 + 80)
+  (setf (aref img (+ 512 80)) 4)
+  ;; entry_size = 128 (at 512 + 84)
+  (setf (aref img (+ 512 84)) 128)
+  ;; Entry 1 (ESP) at offset 1024
+  (let ((esp-type '(#x28 #x73 #x2A #xC1 #x1F #xF8 #xD2 #x11 #xBA #x4B #x00 #xA0 #xC9 #x3E #xC9 #x3B)))
+    (loop for i below 16 for b in esp-type do (setf (aref img (+ 1024 i)) b))
+    (setf (aref img (+ 1024 16)) #x11) ; non-zero part-guid
+    (loop for i below 3 for c across "ESP" do (setf (aref img (+ 1024 56 (* i 2))) (char-code c))))
+  ;; Entry 2 (x86_64 DPS Linux root) at offset 1152
+  (let ((root-type '(#xE3 #xBC #x68 #x4F #xCD #xE8 #xB1 #x4D #x96 #xE7 #xFB #xCA #xF9 #x84 #xB7 #x09))
+        (root-part '(#xAA #xBB #xCC #xDD #x11 #x22 #x33 #x44 #x55 #x66 #x77 #x88 #x99 #xAA #xBB #xCC)))
+    (loop for i below 16 for b in root-type do (setf (aref img (+ 1152 i)) b))
+    (loop for i below 16 for b in root-part do (setf (aref img (+ 1152 16 i)) b))
+    (setf (aref img (+ 1152 32)) #x00 (aref img (+ 1152 33)) #x08) ; 2048
+    (loop for i below 4 for c across "root" do (setf (aref img (+ 1152 56 (* i 2))) (char-code c))))
+  (let ((parts (parse-gpt-table img)))
+    (check "parse-gpt-table extracts 2 non-empty GPT partitions"
+           (= (length parts) 2))
+    (check "parse-gpt-table identifies ESP and x86_64 DPS root GUIDs & names"
+           (and (= (getf (first parts) :index) 1)
+                (string= (getf (first parts) :name) "ESP")
+                (= (getf (second parts) :index) 2)
+                (string= (getf (second parts) :name) "root")
+                (string= (getf (second parts) :type-guid)
+                         "4f68bce3-e8cd-4db1-96e7-fbcaf984b709")
+                (string= (getf (second parts) :part-guid)
+                         "ddccbbaa-2211-4433-5566-778899aabbcc")
+                (= (getf (second parts) :first-lba) 2048)))))
+
+(let ((ext4-buf (make-array 2048 :element-type '(unsigned-byte 8) :initial-element 0))
+      (btrfs-buf (make-array 66048 :element-type '(unsigned-byte 8) :initial-element 0))
+      (xfs-buf (make-array 64 :element-type '(unsigned-byte 8) :initial-element 0)))
+  (setf (aref ext4-buf 1080) #x53 (aref ext4-buf 1081) #xEF)
+  (loop for i below 8 for c across "_BHRfS_M" do (setf (aref btrfs-buf (+ 65600 i)) (char-code c)))
+  (loop for i below 4 for c across "XFSB" do (setf (aref xfs-buf i) (char-code c)))
+  (check "detect-filesystem-type probes ext4, btrfs, xfs, and unknown"
+         (and (string= (detect-filesystem-type ext4-buf) "ext4")
+              (string= (detect-filesystem-type btrfs-buf) "btrfs")
+              (string= (detect-filesystem-type xfs-buf) "xfs")
+              (null (detect-filesystem-type (make-array 64 :element-type '(unsigned-byte 8) :initial-element 0))))))
+
+(check "partition-device-name formats vda, nvme, and mmcblk partitions"
+       (and (string= (partition-device-name "vda" 2) "vda2")
+            (string= (partition-device-name "sda" 1) "sda1")
+            (string= (partition-device-name "nvme0n1" 2) "nvme0n1p2")
+            (string= (partition-device-name "mmcblk0" 3) "mmcblk0p3")))
+
+(multiple-value-bind (path-deps name-map)
+    (parse-modules-dep
+     (format nil "kernel/drivers/virtio/virtio-gpu.ko.zst: kernel/drivers/virtio/virtio_dma_buf.ko.zst~%~
+                  kernel/drivers/virtio/virtio_dma_buf.ko.zst:~%~
+                  kernel/a.ko.zst: kernel/b.ko.zst~%~
+                  kernel/b.ko.zst: kernel/a.ko.zst~%"))
+  (check "resolve-module-load-order orders dependencies before module and handles hyphens"
+         (equal (resolve-module-load-order "virtio-gpu" path-deps name-map)
+                '("kernel/drivers/virtio/virtio_dma_buf.ko.zst"
+                  "kernel/drivers/virtio/virtio-gpu.ko.zst")))
+  (check "resolve-module-load-order terminates safely on cyclic dependencies"
+         (= (length (resolve-module-load-order "a" path-deps name-map)) 2)))
+
+(check "glob-match-p matches Linux modalias wildcards accurately"
+       (and (glob-match-p "pci:v00001AF4d00001050sv*sd*bc*sc*i*"
+                          "pci:v00001AF4d00001050sv00001AF4sd00001100bc03sc00i00")
+            (glob-match-p "virtio:d00000010v?" "virtio:d00000010v1")
+            (not (glob-match-p "virtio:d00000010v?" "virtio:d00000010v12"))
+            (not (glob-match-p "pci:v00008086*" "pci:v00001AF4d00001050"))))
+
+(let ((allowed (make-hash-table :test #'equal)))
+  (setf (gethash "virtio_gpu" allowed) t)
+  (let ((aliases (parse-modules-alias
+                  (format nil "# comment~%alias pci:v00001AF4d00001050* virtio-gpu~%alias pci:v00008086* i915~%")
+                  allowed)))
+    (check "parse-modules-alias filters to present modules and normalizes names"
+           (and (= (length aliases) 1)
+                (string= (cdar aliases) "virtio_gpu")))))
+
+;; Test real libzstd streaming decompression against zstd CLI output (plus raw passthrough)
+(let* ((plain (map '(simple-array (unsigned-byte 8) (*)) #'char-code
+                   "LILAC initrd zstd roundtrip payload 0123456789!"))
+       (raw-pass (zstd-decompress-octets plain)))
+  (check "zstd-decompress-octets passes uncompressed payloads through unchanged"
+         (equalp raw-pass plain))
+  (let* ((tmp-in  (format nil "/tmp/cl-init-zstd-~D.in" (sb-posix:getpid)))
+         (tmp-zst (format nil "/tmp/cl-init-zstd-~D.zst" (sb-posix:getpid))))
+    (unwind-protect
+         (progn
+           (with-open-file (out tmp-in :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
+             (write-sequence plain out))
+           (let ((proc (sb-ext:run-program "/usr/bin/zstd" (list "-q" "-f" "-o" tmp-zst tmp-in)
+                                           :wait t :output nil :error nil)))
+             (when (and proc (zerop (sb-ext:process-exit-code proc)) (probe-file tmp-zst))
+               (let* ((compressed (with-open-file (in tmp-zst :direction :input :element-type '(unsigned-byte 8))
+                                    (let ((v (make-array (file-length in) :element-type '(unsigned-byte 8))))
+                                      (read-sequence v in)
+                                      v)))
+                      (roundtrip (zstd-decompress-octets compressed)))
+                 (check "zstd-decompress-octets decompresses real libzstd frame byte-for-byte"
+                        (equalp roundtrip plain))))))
+      (ignore-errors (delete-file tmp-in))
+      (ignore-errors (delete-file tmp-zst)))))
+
 (format t "~&Results: ~D passed, ~D failed.~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))

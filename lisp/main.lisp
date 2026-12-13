@@ -114,15 +114,19 @@
           (execute-power-action (or action :poweroff) :pid 1))))))
 
 (defun cl-init-main (&key dry-run socket-path control-dev manifest-path
-                          (serve nil) (console nil))
+                          (serve nil) (console nil) (initrd nil))
   "Programmatic entrypoint for cl-init.
-- When PID == 1 and DRY-RUN is NIL, executes the full Linux PID 1 boot & supervision loop.
+- When PID == 1 and DRY-RUN is NIL:
+  * If INITRD or /etc/lilac/initrd-mode is present, runs early-boot initramfs mode (boot-initrd).
+  * Otherwise executes the full Linux PID 1 boot & supervision loop.
 - With :DRY-RUN T :SERVE NIL (or non-PID-1 without :SERVE), runs smoke check and returns :DRY-RUN-OK.
 - With :SERVE T, runs the real supervisor + Unix socket (+ optional serial control & manifest) unprivileged."
   (let ((pid (%current-pid)))
     (when console
       (setf *console-log-stream* *standard-output*))
     (cond
+      ((and (= pid 1) (not dry-run) (or initrd (initramfs-mode-p)))
+       (boot-initrd))
       ((and (= pid 1) (not dry-run))
        (%boot-pid1 :socket-path socket-path
                    :control-dev control-dev
@@ -214,10 +218,11 @@
           :ctl-expr ctl-expr)))
 
 (defun cl-init-cli-main ()
-  "Executable toplevel for build/cl-init. Auto-boots PID 1 when getpid()==1."
+  "Executable toplevel for build/cl-init. Auto-boots PID 1 (initrd or real root) when getpid()==1."
   (let ((pid (%current-pid)))
     (when (= pid 1)
-      (cl-init-main :dry-run nil)
+      (cl-init-main :dry-run nil
+                    :initrd (not (null (member "--initrd" (rest sb-ext:*posix-argv*) :test #'string=))))
       ;; Never return from PID 1
       (loop (sleep 1)))
     (let* ((opts (%parse-cli-args (rest sb-ext:*posix-argv*)))

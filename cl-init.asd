@@ -17,4 +17,5 @@
      (:file "supervisor")
      (:file "protocol")
      (:file "socket")
+     (:file "initrd")
      (:file "main")))))

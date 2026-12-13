@@ -172,6 +172,25 @@
    #:write-control-message
    #:read-control-message
    #:control-call
+   ;; Initramfs / early-boot mode
+   #:*initrd-marker-path*
+   #:*switch-root-helper-path*
+   #:*initrd-default-root-timeout*
+   #:host-dps-root-type-guid
+   #:initramfs-mode-p
+   #:zstd-decompress-octets
+   #:format-gpt-guid
+   #:parse-gpt-table
+   #:detect-filesystem-type
+   #:partition-device-name
+   #:normalize-module-name
+   #:parse-modules-dep
+   #:parse-modules-alias
+   #:glob-match-p
+   #:resolve-module-load-order
+   #:load-initrd-modules
+   #:discover-root-device
+   #:boot-initrd
    ;; Entrypoints
    #:cl-init-main
    #:cl-init-cli-main))
