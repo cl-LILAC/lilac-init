@@ -193,6 +193,8 @@
    #:resolve-module-load-order
    #:load-initrd-modules
    #:discover-root-device
+   #:resolve-os-generation-boot
+   #:replace-subvol-mount-option
    #:boot-initrd
    ;; Entrypoints
    #:cl-init-main

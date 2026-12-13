@@ -934,5 +934,104 @@
               (string= (getf (second entries) :options) "subvol=@home,noatime")
               (nth-value 2 (parse-mount-options (getf (third entries) :options))))))
 
+;;; ---------------------------------------------------------------------------
+;;; Gear-2 Btrfs OS Generation Boot & Autonomous Rollback unit tests
+;;; ---------------------------------------------------------------------------
+
+(let ((descriptors '((:id "os-001" :subvol "@root" :description "Initial known-good")
+                     (:id "os-002" :subvol "@snapshots/os-002" :description "Upgrade trial"))))
+  ;; 1. Normal known-good boot (no trial active -> state unchanged nil)
+  (let ((state '(:slot :os :active "os-001" :known-good "os-001" :trial nil
+                 :trial-boot-attempts 0 :max-trial-boots 2 :unhealthy nil :last-rollback nil)))
+    (multiple-value-bind (id subvol updated ev)
+        (resolve-os-generation-boot state descriptors
+                                    :available-subvols '("@root" "@snapshots/os-002"))
+      (check "resolve-os-generation-boot normal known-good boot chooses @root with nil updated-state"
+             (and (string= id "os-001")
+                  (string= subvol "@root")
+                  (null updated)
+                  (eq (getf ev :event) :os-boot)
+                  (string= (getf ev :subvol) "@root")))))
+
+  ;; 2. Trial boot 1 of 2 (increments :trial-boot-attempts to 1, chooses @snapshots/os-002)
+  (let ((state '(:slot :os :active "os-002" :known-good "os-001" :trial "os-002"
+                 :trial-boot-attempts 0 :max-trial-boots 2 :unhealthy nil :last-rollback nil)))
+    (multiple-value-bind (id subvol updated ev)
+        (resolve-os-generation-boot state descriptors
+                                    :available-subvols '("@root" "@snapshots/os-002"))
+      (check "resolve-os-generation-boot trial boot 1/2 increments attempts and selects trial subvol"
+             (and (string= id "os-002")
+                  (string= subvol "@snapshots/os-002")
+                  (eql (getf updated :trial-boot-attempts) 1)
+                  (string= (getf updated :active) "os-002")
+                  (string= (getf updated :trial) "os-002")
+                  (eql (getf state :trial-boot-attempts) 0) ; pure: original state unmutated
+                  (eq (getf ev :event) :os-trial-boot)
+                  (eql (getf ev :attempt) 1)
+                  (eql (getf ev :max-boots) 2)))))
+
+  ;; 3. Trial boot exhausted (attempts >= max-trial-boots -> autonomous rollback to os-001)
+  (let ((state '(:slot :os :active "os-002" :known-good "os-001" :trial "os-002"
+                 :trial-boot-attempts 2 :max-trial-boots 2 :unhealthy ("os-000") :last-rollback nil)))
+    (multiple-value-bind (id subvol updated ev)
+        (resolve-os-generation-boot state descriptors
+                                    :available-subvols '("@root" "@snapshots/os-002"))
+      (check "resolve-os-generation-boot rolls back autonomously when trial boots exhausted"
+             (and (string= id "os-001")
+                  (string= subvol "@root")
+                  (string= (getf updated :active) "os-001")
+                  (null (getf updated :trial))
+                  (eql (getf updated :trial-boot-attempts) 0)
+                  (member "os-002" (getf updated :unhealthy) :test #'string=)
+                  (member "os-000" (getf updated :unhealthy) :test #'string=)
+                  (equal (getf updated :last-rollback)
+                         '(:from "os-002" :to "os-001" :reason :boot-trial-exhausted))
+                  (eq (getf ev :event) :os-rolled-back)
+                  (eq (getf ev :reason) :boot-trial-exhausted)
+                  (string= (getf ev :from) "os-002")
+                  (string= (getf ev :to) "os-001")))))
+
+  ;; 4. Missing trial subvol (falls back immediately to os-001 with :reason :missing-subvol)
+  (let ((state '(:slot :os :active "os-002" :known-good "os-001" :trial "os-002"
+                 :trial-boot-attempts 0 :max-trial-boots 2 :unhealthy nil :last-rollback nil)))
+    (multiple-value-bind (id subvol updated ev)
+        (resolve-os-generation-boot state descriptors
+                                    :available-subvols '("@root"))
+      (check "resolve-os-generation-boot falls back immediately to known-good when trial subvol missing"
+             (and (string= id "os-001")
+                  (string= subvol "@root")
+                  (string= (getf updated :active) "os-001")
+                  (null (getf updated :trial))
+                  (member "os-002" (getf updated :unhealthy) :test #'string=)
+                  (equal (getf updated :last-rollback)
+                         '(:from "os-002" :to "os-001" :reason :missing-subvol))
+                  (eq (getf ev :event) :os-rolled-back)
+                  (eq (getf ev :reason) :missing-subvol)))))
+
+  ;; 5. Unsafe subvol path traversal rejected
+  (let ((bad-descs '((:id "os-001" :subvol "@root")
+                     (:id "os-bad" :subvol "../escape")))
+        (state '(:slot :os :active "os-bad" :known-good "os-001" :trial "os-bad"
+                 :trial-boot-attempts 0 :max-trial-boots 2 :unhealthy nil :last-rollback nil)))
+    (multiple-value-bind (id subvol updated ev)
+        (resolve-os-generation-boot state bad-descs)
+      (check "resolve-os-generation-boot rejects unsafe traversal subvol and rolls back to known-good"
+             (and (string= id "os-001")
+                  (string= subvol "@root")
+                  (not (null updated))
+                  (eq (getf ev :event) :os-rolled-back)
+                  (eq (getf ev :reason) :missing-subvol))))))
+
+;; 6. replace-subvol-mount-option tests
+(check "replace-subvol-mount-option replaces subvol= and preserves other btrfs options"
+       (and (string= (replace-subvol-mount-option "subvol=@root,compress=zstd:1" "@snapshots/os-002")
+                     "subvol=@snapshots/os-002,compress=zstd:1")
+            (string= (replace-subvol-mount-option "compress=zstd:1,subvolid=256,space_cache=v2" "@root")
+                     "compress=zstd:1,subvol=@root,space_cache=v2")
+            (string= (replace-subvol-mount-option "compress=zstd:1" "@snapshots/os-002")
+                     "subvol=@snapshots/os-002,compress=zstd:1")
+            (string= (replace-subvol-mount-option nil "@snapshots/os-002")
+                     "subvol=@snapshots/os-002")))
+
 (format t "~&Results: ~D passed, ~D failed.~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))

@@ -632,6 +632,288 @@ Returns (VALUES dev-path description) or NIL."
           (setf start (1+ i))))
       (nreverse parts))))
 
+;;; ---------------------------------------------------------------------------
+;;; Gear-2 Btrfs OS Generation Boot & Autonomous Rollback
+;;; ---------------------------------------------------------------------------
+
+(defun %safe-subvol-char-p (ch)
+  (let ((code (char-code ch)))
+    (or (<= 48 code 57)   ; 0-9
+        (<= 65 code 90)   ; A-Z
+        (<= 97 code 122)  ; a-z
+        (char= ch #\@)
+        (char= ch #\-)
+        (char= ch #\_)
+        (char= ch #\.)
+        (char= ch #\/))))
+
+(defun %safe-btrfs-subvol-p (subvol)
+  "Return T when SUBVOL is a safe relative btrfs subvolume path (no leading '/', no '..', no commas)."
+  (and (stringp subvol)
+       (> (length subvol) 0)
+       (<= (length subvol) 256)
+       (char/= (char subvol 0) #\/)
+       (char/= (char subvol (1- (length subvol))) #\/)
+       (not (string= subvol "."))
+       (not (search ".." subvol))
+       (not (search "//" subvol))
+       (every #'%safe-subvol-char-p subvol)))
+
+(defun %subvol-option-token-p (tok)
+  (or (and (>= (length tok) 7) (string= tok "subvol=" :end1 7))
+      (and (>= (length tok) 9) (string= tok "subvolid=" :end1 9))))
+
+(defun replace-subvol-mount-option (opt-data new-subvol)
+  "Replace any existing subvol=... or subvolid=... token in comma-separated OPT-DATA
+with subvol=NEW-SUBVOL (or prepend subvol=NEW-SUBVOL when none was present)."
+  (unless (and (stringp new-subvol) (> (length new-subvol) 0))
+    (return-from replace-subvol-mount-option opt-data))
+  (let* ((replacement (concatenate 'string "subvol=" new-subvol))
+         (tokens (%split-csv opt-data))
+         (replaced nil)
+         (out '()))
+    (dolist (tok tokens)
+      (if (%subvol-option-token-p tok)
+          (unless replaced
+            (push replacement out)
+            (setf replaced t))
+          (push tok out)))
+    (setf out (nreverse out))
+    (unless replaced
+      (push replacement out))
+    (format nil "~{~A~^,~}" out)))
+
+(defun %extract-subvol-mount-option (opt-data &optional (default "@root"))
+  "Extract the existing safe subvol=... value from OPT-DATA, or return DEFAULT."
+  (dolist (tok (%split-csv opt-data) default)
+    (when (and (> (length tok) 7) (string= tok "subvol=" :end1 7))
+      (let ((val (subseq tok 7)))
+        (when (%safe-btrfs-subvol-p val)
+          (return val))))))
+
+(defun %update-state-plist (state &rest kv-pairs)
+  "Return a fresh shallow copy of plist STATE with KV-PAIRS updated."
+  (let ((copy (copy-list (if (and (listp state) (evenp (length state))) state nil))))
+    (loop for (k v) on kv-pairs by #'cddr
+          do (setf (getf copy k) v))
+    copy))
+
+(defun %resolve-generation-subvol (id descriptors available-subvols)
+  "Look up ID in DESCRIPTORS and return its :SUBVOL when safe and present in AVAILABLE-SUBVOLS."
+  (when (stringp id)
+    (let ((desc (find id descriptors
+                      :key (lambda (d) (and (listp d) (evenp (length d)) (getf d :id)))
+                      :test #'string=)))
+      (when desc
+        (let ((subvol (getf desc :subvol)))
+          (when (and (%safe-btrfs-subvol-p subvol)
+                     (or (null available-subvols)
+                         (member subvol available-subvols :test #'string=)))
+            subvol))))))
+
+(defun %mark-unhealthy (state id)
+  "Return a fresh deduplicated :UNHEALTHY list from STATE containing ID."
+  (let ((existing (copy-list (getf state :unhealthy))))
+    (if (and (stringp id) (not (member id existing :test #'string=)))
+        (cons id existing)
+        existing)))
+
+(defun resolve-os-generation-boot (state descriptors &key available-subvols (default-subvol "@root"))
+  "Pure Gear-2 OS generation boot & autonomous rollback state machine.
+Returns (VALUES chosen-id chosen-subvol updated-state-or-nil event-plist)."
+  (let* ((st (if (and (listp state) (evenp (length state))) state nil))
+         (active (getf st :active))
+         (known-good (getf st :known-good))
+         (trial (getf st :trial))
+         (in-trial-p (and (stringp trial) (stringp active) (string= trial active)))
+         (active-subvol (%resolve-generation-subvol active descriptors available-subvols))
+         (good-subvol (%resolve-generation-subvol known-good descriptors available-subvols)))
+    (if in-trial-p
+        (let* ((raw-attempts (getf st :trial-boot-attempts))
+               (attempts (if (and (integerp raw-attempts) (>= raw-attempts 0)) raw-attempts 0))
+               (raw-max (getf st :max-trial-boots))
+               (max-boots (max 1 (if (integerp raw-max) raw-max 2)))
+               (rollback-good-subvol (and (stringp known-good)
+                                          (not (string= known-good trial))
+                                          good-subvol)))
+          (cond
+            ((and (>= attempts max-boots) rollback-good-subvol)
+             (let ((updated (%update-state-plist
+                             st
+                             :active known-good
+                             :trial nil
+                             :trial-boot-attempts 0
+                             :unhealthy (%mark-unhealthy st trial)
+                             :last-rollback (list :from trial :to known-good
+                                                  :reason :boot-trial-exhausted))))
+               (values known-good rollback-good-subvol updated
+                       (list :event :os-rolled-back
+                             :from trial
+                             :to known-good
+                             :reason :boot-trial-exhausted))))
+            (active-subvol
+             (let* ((next-attempt (1+ attempts))
+                    (updated (%update-state-plist st :trial-boot-attempts next-attempt)))
+               (values active active-subvol updated
+                       (list :event :os-trial-boot
+                             :id active
+                             :attempt next-attempt
+                             :max-boots max-boots))))
+            (rollback-good-subvol
+             (let ((updated (%update-state-plist
+                             st
+                             :active known-good
+                             :trial nil
+                             :trial-boot-attempts 0
+                             :unhealthy (%mark-unhealthy st trial)
+                             :last-rollback (list :from trial :to known-good
+                                                  :reason :missing-subvol))))
+               (values known-good rollback-good-subvol updated
+                       (list :event :os-rolled-back
+                             :from trial
+                             :to known-good
+                             :reason :missing-subvol))))
+            (t
+             (let ((updated (%update-state-plist
+                             st
+                             :active nil
+                             :trial nil
+                             :trial-boot-attempts 0
+                             :unhealthy (%mark-unhealthy st trial)
+                             :last-rollback (list :from trial :to nil
+                                                  :reason :missing-subvol))))
+               (values nil default-subvol updated
+                       (list :event :os-rolled-back
+                             :from trial
+                             :to nil
+                             :subvol default-subvol
+                             :reason :missing-subvol))))))
+        (let ((chosen-id (cond
+                           (active-subvol active)
+                           (good-subvol known-good)
+                           (t nil)))
+              (chosen-subvol (or active-subvol good-subvol default-subvol)))
+          (values chosen-id chosen-subvol nil
+                  (list :event :os-boot :id chosen-id :subvol chosen-subvol))))))
+
+(defun %directory-exists-p (path)
+  (let ((st (ignore-errors (sb-posix:stat path))))
+    (and st (sb-posix:s-isdir (sb-posix:stat-mode st)))))
+
+(defun %read-sexp-safely (path)
+  "Read a single pure-data s-expression from PATH with standard syntax and *READ-EVAL* NIL."
+  (handler-case
+      (when (probe-file path)
+        (with-open-file (in path :direction :input :external-format :utf-8)
+          (with-standard-io-syntax
+            (let ((*read-eval* nil)
+                  (*package* (find-package :cl-init)))
+              (read in nil nil)))))
+    (error (c)
+      (record-log :warn :initrd
+                  (format nil "Failed reading sexp ~A: ~A" path c))
+      nil)))
+
+(defun %write-os-generation-state-atomic (path form)
+  "Atomically persist OS generation STATE FORM via PATH.tmp -> sb-posix:rename -> sync(2)."
+  (let ((tmp (concatenate 'string path ".tmp")))
+    (with-open-file (out tmp
+                         :direction :output
+                         :if-exists :supersede
+                         :if-does-not-exist :create
+                         :external-format :utf-8)
+      (with-standard-io-syntax
+        (let ((*print-pretty* nil)
+              (*print-circle* nil)
+              (*print-readably* nil)
+              (*package* (find-package :cl-init)))
+          (format out "~S~%" form)
+          (finish-output out))))
+    (sb-posix:rename tmp path)
+    (%c-sync)
+    path))
+
+(defun %maybe-resolve-btrfs-os-generation (root-dev opt-data)
+  "Mount ROOT-DEV top-level (subvolid=5) on /run/btrfs-top, evaluate Gear-2 OS generation
+state and autonomous rollback if present, persist any state transition atomically, and
+return updated OPT-DATA (or original OPT-DATA on absence/error)."
+  (let* ((top-dir "/run/btrfs-top")
+         (gen-dir "/run/btrfs-top/@lilac-generations/os-generations")
+         (state-path "/run/btrfs-top/@lilac-generations/os-generations/state.sexp")
+         (default-subvol (%extract-subvol-mount-option opt-data "@root"))
+         (mounted-p nil)
+         (result-opt-data opt-data))
+    (handler-case
+        (unwind-protect
+             (progn
+               (when (eq (ensure-mount root-dev top-dir "btrfs" 0 "subvolid=5") :mounted)
+                 (setf mounted-p t))
+               (when (and mounted-p (probe-file state-path))
+                 (let ((state (%read-sexp-safely state-path)))
+                   (if (and (listp state) (evenp (length state)) (not (null state)))
+                       (let ((descriptors '())
+                             (available-subvols '()))
+                         (dolist (entry (%list-dir-names gen-dir))
+                           (let ((entry-dir (concatenate 'string gen-dir "/" entry)))
+                             (when (%directory-exists-p entry-dir)
+                               (let* ((desc-path (concatenate 'string entry-dir "/generation.sexp"))
+                                      (desc (%read-sexp-safely desc-path)))
+                                 (when (and (listp desc) (evenp (length desc))
+                                            (stringp (getf desc :id))
+                                            (stringp (getf desc :subvol)))
+                                   (push desc descriptors)
+                                   (let ((sv (getf desc :subvol)))
+                                     (when (and (%safe-btrfs-subvol-p sv)
+                                                (%directory-exists-p
+                                                 (concatenate 'string top-dir "/" sv)))
+                                       (pushnew sv available-subvols :test #'string=))))))))
+                         (when (and (%safe-btrfs-subvol-p default-subvol)
+                                    (%directory-exists-p
+                                     (concatenate 'string top-dir "/" default-subvol)))
+                           (pushnew default-subvol available-subvols :test #'string=))
+                         (if available-subvols
+                             (multiple-value-bind (chosen-id chosen-subvol updated-state event-info)
+                                 (resolve-os-generation-boot
+                                  state (nreverse descriptors)
+                                  :available-subvols available-subvols
+                                  :default-subvol default-subvol)
+                               (when updated-state
+                                 (handler-case
+                                     (%write-os-generation-state-atomic state-path updated-state)
+                                   (error (c)
+                                     (record-log :warn :initrd
+                                                 (format nil "Failed persisting OS generation state ~A: ~A"
+                                                         state-path c)))))
+                               (let ((ev (getf event-info :event)))
+                                 (if (eq ev :os-rolled-back)
+                                     (record-log :warn :initrd
+                                                 (format nil "OS generation ROLLBACK: ~A -> ~A (subvol=~A, reason=~S)"
+                                                         (or (getf event-info :from) "<none>")
+                                                         (or (getf event-info :to) "<default>")
+                                                         chosen-subvol
+                                                         (getf event-info :reason))
+                                                 :data event-info)
+                                     (record-log :info :initrd
+                                                 (format nil "OS generation boot: id=~A subvol=~A event=~S"
+                                                         (or chosen-id "<default>")
+                                                         chosen-subvol
+                                                         ev)
+                                                 :data event-info)))
+                               (setf result-opt-data
+                                     (replace-subvol-mount-option opt-data chosen-subvol)))
+                             (record-log :warn :initrd
+                                         "No verified btrfs OS subvolumes found on /run/btrfs-top; keeping cmdline rootflags")))
+                       (record-log :warn :initrd
+                                   (format nil "Ignoring malformed OS generation state at ~A" state-path))))))
+          (when mounted-p
+            (let ((urc (%c-umount2 top-dir 0)))
+              (unless (zerop urc)
+                (%c-umount2 top-dir +mnt-detach+)))))
+      (error (c)
+        (record-log :warn :initrd
+                    (format nil "OS generation resolution skipped (~A); falling back to cmdline rootflags" c))))
+    result-opt-data))
+
 (defun %exec-switch-root (helper-path newroot real-init)
   "Replace current PID 1 process with HELPER-PATH NEWROOT REAL-INIT via execv(2)."
   (let ((argv (sb-alien:make-alien sb-alien:c-string 4)))
@@ -736,6 +1018,8 @@ instead of panicking the kernel."
                                 (and head (detect-filesystem-type head)))
                               "ext4")))
           (multiple-value-bind (opt-flags opt-data) (parse-mount-options rootflags)
+            (when (string= probed-fs "btrfs")
+              (setf opt-data (%maybe-resolve-btrfs-os-generation root-dev opt-data)))
             (let ((flags (if rw-p
                              (logandc2 opt-flags +ms-rdonly+)
                              (logior opt-flags +ms-rdonly+))))
