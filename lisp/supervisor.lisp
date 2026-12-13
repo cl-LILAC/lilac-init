@@ -82,7 +82,7 @@
 ;;; Event emission
 ;;; ---------------------------------------------------------------------------
 
-(defun emit-event (sup topic event-name data)
+(defmethod emit-event ((sup supervisor) topic event-name data)
   "Emit a structured event envelope to any subscribed control clients."
   (let ((envelope (list :event event-name
                         :topic topic
@@ -91,6 +91,12 @@
     (when (and sup (supervisor-socket-server sup))
       (broadcast-control-event (supervisor-socket-server sup) envelope))
     envelope))
+
+(defmethod emit-event ((sup null) topic event-name data)
+  (list :event event-name
+        :topic topic
+        :timestamp (get-universal-time)
+        :data data))
 
 (defun %set-service-state (sup svc new-state)
   (let ((old-state (service-state svc)))
@@ -161,7 +167,8 @@
     (setf (service-process svc) nil))
   (setf (service-pid svc) nil
         (service-ready-p svc) nil
-        (%service-readiness-deadline svc) nil))
+        (%service-readiness-deadline svc) nil
+        (%service-trial-promote-deadline svc) nil))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Readiness Helpers (:immediate | (:path ...) | :notify-fd | :control-ack)
@@ -183,12 +190,28 @@
             (%service-notify-fd svc) fd)
       path)))
 
+(defun %arm-trial-promotion-deadline (svc)
+  "If SVC is running a trial generation, arm its stability grace-window promotion deadline."
+  (setf (%service-trial-promote-deadline svc) nil)
+  (let ((slot (service-generation-slot svc)))
+    (when slot
+      (let* ((state (read-slot-state slot))
+             (trial (getf state :trial))
+             (active (service-active-generation svc)))
+        (when (and (stringp trial) (stringp active) (string= trial active))
+          (let ((grace (or (service-generation-grace-seconds svc)
+                           (getf state :grace-seconds)
+                           +default-grace-seconds+)))
+            (setf (%service-trial-promote-deadline svc)
+                  (+ (%monotonic-seconds) grace))))))))
+
 (defun %mark-service-ready (sup svc &optional (source :readiness))
   "Transition a :STARTING service into :RUNNING (ready), closing any notify FIFO."
   (unless (service-ready-p svc)
     (%close-notify-fifo svc)
     (setf (service-ready-p svc) t
           (%service-readiness-deadline svc) nil)
+    (%arm-trial-promotion-deadline svc)
     (record-log :info :service
                 (format nil "Service ~S is ready (~S, pid=~D)"
                         (service-name svc) source (service-pid svc))
@@ -268,10 +291,21 @@
       (not (eq (service-stdio svc) :pipe))
       (eq (service-readiness svc) :notify-fd)))
 
-(defun %build-spawn-command (sup svc helper)
-  "Return (VALUES prog args notify-fifo-path) for spawning SVC."
-  (let* ((cmd (service-command svc))
-         (stdio (service-stdio svc))
+(defun %effective-service-command (svc)
+  "Resolve SVC's launch command, honoring its active :GENERATION-SLOT if present.
+Returns (VALUES cmd active-gen-id)."
+  (let ((slot (service-generation-slot svc)))
+    (if slot
+        (multiple-value-bind (gen-id gen-cmd)
+            (resolve-active-generation slot)
+          (if (and gen-id (consp gen-cmd) (every #'stringp gen-cmd))
+              (values gen-cmd gen-id)
+              (values (service-command svc) nil)))
+        (values (service-command svc) nil))))
+
+(defun %build-spawn-command (sup svc helper cmd)
+  "Return (VALUES prog args notify-fifo-path) for spawning SVC with CMD."
+  (let* ((stdio (service-stdio svc))
          (tty-dev (when (and (consp stdio) (eq (first stdio) :tty)) (second stdio)))
          (notify-path (when (eq (service-readiness svc) :notify-fd)
                         (%open-service-notify-fifo sup svc))))
@@ -322,19 +356,20 @@
 
 (defun %spawn-service-now (sup svc)
   "Spawn SVC's OS process immediately without checking dependencies."
-  (let ((cmd (service-command svc)))
+  (multiple-value-bind (cmd gen-id) (%effective-service-command svc)
     (unless (and (consp cmd) (stringp (first cmd)))
       (error 'service-error
              :service-name (service-name svc)
              :message (format nil "Invalid service command: ~S" cmd)))
     (%close-service-process sup svc)
+    (setf (service-active-generation svc) gen-id)
     (%set-service-state sup svc :starting)
     (handler-case
         (let* ((helper (find-spawn-helper))
                (stdio (service-stdio svc))
                (tty-p (and (consp stdio) (eq (first stdio) :tty))))
           (multiple-value-bind (prog args _notify-path)
-              (%build-spawn-command sup svc helper)
+              (%build-spawn-command sup svc helper cmd)
             (declare (ignore _notify-path))
             (let* ((proc (sb-ext:run-program prog args
                                              :search t
@@ -356,11 +391,12 @@
                                      (not (null (ensure-service-cgroup (service-cgroup svc))))
                                      (attach-pid-to-cgroup (service-cgroup svc) pid))))
                 (record-log :info :service
-                            (format nil "Started service ~S (pid=~D~:[~; cgroup2~]~:[~; trampoline~])"
-                                    (service-name svc) pid cg-attached (not (null helper)))
+                            (format nil "Started service ~S (pid=~D~:[~; cgroup2~]~:[~; trampoline~]~@[ gen=~A~])"
+                                    (service-name svc) pid cg-attached (not (null helper)) gen-id)
                             :data (list :name (service-name svc)
                                         :pid pid
                                         :command cmd
+                                        :generation gen-id
                                         :cgroup2 cg-attached
                                         :trampoline (not (null helper))
                                         :readiness (service-readiness svc))))
@@ -368,6 +404,7 @@
                   (progn
                     (setf (service-ready-p svc) t
                           (%service-readiness-deadline svc) nil)
+                    (%arm-trial-promotion-deadline svc)
                     (%set-service-state sup svc :running))
                   (setf (%service-readiness-deadline svc)
                         (+ (%monotonic-seconds) (service-readiness-timeout svc))))
@@ -422,6 +459,10 @@
                     :reason reason
                     :message message
                     :exit-code exit-code))
+  ;; Pillar 2: If SVC is running a trial generation and exhausted its trial budget,
+  ;; roll back automatically to known-good and restart cleanly.
+  (when (%record-trial-failure-and-maybe-rollback sup svc reason)
+    (return-from %record-service-failure svc))
   (let ((policy (service-restart-policy svc))
         (count (service-restart-count svc))
         (limit (service-max-restarts svc)))
@@ -556,6 +597,15 @@ and spawn automatically as soon as those dependencies become :RUNNING."
   (stop-service sup name)
   (start-service sup name))
 
+(defmethod %restart-services-for-slot ((sup supervisor) slot)
+  (dolist (svc (list-services))
+    (when (eq (service-generation-slot svc) slot)
+      (when (member (service-state svc) '(:running :starting :waiting :backoff :failed))
+        (setf (service-restart-count svc) 0
+              (service-next-restart-time svc) nil)
+        (stop-service sup (service-name svc))
+        (start-service sup (service-name svc))))))
+
 (defun stop-all-services (sup)
   "Stop all active services in reverse dependency order."
   (let ((order (ignore-errors (reverse (resolve-start-order)))))
@@ -602,8 +652,15 @@ and spawn automatically as soon as those dependencies become :RUNNING."
         (:running
          (%drain-service-output sup svc)
          (let ((proc (service-process svc)))
-           (when (and proc (not (sb-ext:process-alive-p proc)))
-             (%handle-exited-service sup svc))))
+           (if (and proc (not (sb-ext:process-alive-p proc)))
+               (%handle-exited-service sup svc)
+               (let ((dl (%service-trial-promote-deadline svc)))
+                 (when (and dl (>= now dl) (service-generation-slot svc))
+                   (setf (%service-trial-promote-deadline svc) nil)
+                   (ignore-errors
+                     (confirm-generation-healthy (service-generation-slot svc)
+                                                 :reason :grace-elapsed
+                                                 :supervisor sup)))))))
         (:waiting
          (cond
            ((%hard-dependencies-ready-p svc)
@@ -648,6 +705,12 @@ and spawn automatically as soon as those dependencies become :RUNNING."
          (let ((due (service-next-restart-time svc)))
            (when due
              (let ((rem-ms (max 1 (round (* 1000.0d0 (- due now))))))
+               (when (< rem-ms max-ms)
+                 (setf max-ms rem-ms))))))
+        (:running
+         (let ((dl (%service-trial-promote-deadline svc)))
+           (when dl
+             (let ((rem-ms (max 1 (round (* 1000.0d0 (- dl now))))))
                (when (< rem-ms max-ms)
                  (setf max-ms rem-ms))))))
         (:starting

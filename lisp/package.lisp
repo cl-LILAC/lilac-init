@@ -35,6 +35,9 @@
    #:service-readiness
    #:service-readiness-timeout
    #:service-ready-p
+   #:service-generation-slot
+   #:service-generation-grace-seconds
+   #:service-active-generation
    #:service-state
    #:service-pid
    #:service-process
@@ -107,6 +110,22 @@
    #:*default-manifest-path*
    #:load-service-manifest
    #:load-service-manifest-string
+   ;; Per-slot core generations & automatic rollback
+   #:*generations-root*
+   #:generation-error
+   #:generation-error-slot
+   #:generation-error-id
+   #:generation-error-code
+   #:generation-error-message
+   #:read-generation-descriptor
+   #:list-generation-slots
+   #:read-slot-state
+   #:write-slot-state
+   #:list-generations
+   #:resolve-active-generation
+   #:activate-generation
+   #:confirm-generation-healthy
+   #:rollback-generation
    ;; Supervisor (real process supervision + fault registry + events)
    #:supervisor
    #:*supervisor*

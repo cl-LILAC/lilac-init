@@ -13,6 +13,7 @@
      (:file "linux")
      (:file "uevent")
      (:file "manifest")
+     (:file "generations")
      (:file "supervisor")
      (:file "protocol")
      (:file "socket")

@@ -47,10 +47,12 @@ Error / Condition:
 | `:list-faults` | `nil` | Return all pending interactive `service-fault` records awaiting operator restarts. |
 | `:recent-logs` | `(:limit 50 :subsystem nil)` | Return recent structured `log-record` snapshots. |
 | `:invoke-restart` | `(:fault-id <int> :restart <sym>)` | Resolve a pending interactive `service-fault` condition (`:retry-service`, `:disable-service`, `:mark-failed`). |
-| `:subscribe-events` | `(:topics (:service :uevent :log))` | Stream async event envelopes on this connection. |
-| `:list-generations` | `nil` | List known desktop/system Lisp core generations and health status. |
-| `:rollback-generation` | `(:id <id>)` | Mark target generation active and restart the desktop session. |
-| `:system-power` | `(:action :reboot \| :poweroff \| :suspend)` | Trigger controlled system power transition. |
+| `:subscribe-events` | `(:topics (:service :uevent :log :generation))` | Stream async event envelopes on this connection. |
+| `:list-generations` | `(:slot <sym\|nil>)` | List known per-slot generations (`:slot`, `:id`, `:command`, `:description`, `:status`, `:active-p`, `:known-good-p`, `:trial-p`, `:unhealthy-p`, `:created-at`, `:metadata`). |
+| `:activate-generation` | `(:slot <sym> :id <str> :trial <bool> :grace-seconds <num\|nil> :max-trial-failures <int\|nil>)` | Activate target generation for `:slot` (as a trial by default) and restart any bound service. |
+| `:rollback-generation` | `(:slot <sym> :id <str\|nil>)` | Roll `:slot` back to `:known-good` (or explicit `:id`) and restart any bound service. |
+| `:confirm-generation-healthy` | `(:slot <sym>)` | Immediately promote `:slot`'s active/trial generation to `:known-good`. |
+| `:system-power` | `(:action :reboot \| :poweroff \| :halt \| :stop \| :suspend)` | Trigger controlled system power transition. |
 
 ## Async Event Envelope (Subscribed Clients)
 
@@ -65,3 +67,4 @@ Topics and events emitted:
 - `:service` — `:service-state-changed`, `:service-ready`, `:service-fault`, `:service-fault-pending`
 - `:log` — `:log-entry` (live structured `log-record` stream for external loggers like `lilac-logd`)
 - `:uevent` — `:kernel-uevent` (parsed `NETLINK_KOBJECT_UEVENT` hotplug frames)
+- `:generation` — `:generation-activated`, `:generation-promoted`, `:generation-rolled-back`

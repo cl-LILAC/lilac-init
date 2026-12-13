@@ -642,5 +642,155 @@
     (ignore-errors (sb-posix:rmdir tmp-dir))
     (setf *supervisor* nil)))
 
+;;; ===========================================================================
+;;; Part E: Phase 2 Per-Slot Core Generations & Automatic Rollback (Pillar 2)
+;;; ===========================================================================
+
+(format t "~&Running Phase 2 per-slot core generation & automatic rollback tests...~%")
+
+(check "generation slug validation rejects path traversal"
+       (handler-case
+           (progn (read-generation-descriptor :demo "../escape" :errorp t) nil)
+         (generation-error (c) (eq (generation-error-code c) :invalid-generation-slug))))
+
+(clear-services)
+(setf *log-ring* (make-log-ring :capacity 1024))
+
+(let* ((tmp-dir (format nil "/tmp/cl-init-p2-~D" (sb-posix:getpid)))
+       (gen-root (format nil "~A/generations" tmp-dir))
+       (sock-path (format nil "~A/ctl.sock" tmp-dir))
+       (*generations-root* gen-root)
+       (srv nil)
+       (sup nil)
+       (sup-thread nil)
+       (gen-sub nil))
+  (flet ((write-gen (id cmd desc)
+           (let ((p (format nil "~A/demo/~A/generation.sexp" gen-root id)))
+             (ensure-directories-exist p)
+             (with-open-file (out p :direction :output :if-exists :supersede)
+               (format out "~S~%" (list :id id :command cmd :description desc
+                                        :created-at (get-universal-time)))))))
+    (write-gen "gen-1" '("/bin/sh" "-c" "echo gen-1-alive; exec sleep 30") "Initial known-good")
+    (write-gen "gen-bad" '("/bin/sh" "-c" "echo gen-bad-crashing; exit 77") "Broken trial")
+    (write-gen "gen-2" '("/bin/sh" "-c" "echo gen-2-alive; exec sleep 30") "Healthy upgrade")
+    (write-slot-state :demo (list :slot :demo :active "gen-1" :known-good "gen-1"
+                                  :trial nil :trial-failures 0
+                                  :max-trial-failures 2 :grace-seconds 0.25
+                                  :unhealthy nil)
+                      :root gen-root))
+
+  (define-service :gen-demo
+    :command '("/bin/false")
+    :generation-slot :demo
+    :generation-grace-seconds 0.25
+    :restart-policy :on-failure
+    :max-restarts 5
+    :backoff-seconds 0.05
+    :autostart nil
+    :description "Service supervised by per-slot generation watchdog")
+
+  (unwind-protect
+       (progn
+         (setf srv (start-control-server sock-path)
+               sup (make-supervisor :socket-server srv :tick-seconds 0.01))
+         (setf *supervisor* sup)
+         (setf sup-thread
+               (sb-thread:make-thread
+                (lambda ()
+                  (let ((*generations-root* gen-root))
+                    (run-supervisor sup)))
+                :name "cl-init-p2-test-supervisor"))
+         (wait-until (lambda () (supervisor-running-p sup)) :timeout 2.0)
+
+         (setf gen-sub (connect-control-client sock-path))
+         (write-control-message gen-sub '(:id 300 :op :subscribe-events :args (:topics (:generation))))
+         (read-control-message gen-sub :timeout-seconds 2.0)
+
+         ;; 1. Start :gen-demo -> resolves gen-1 from slot :demo
+         (let* ((r (control-call sock-path '(:id 301 :op :start-service :args (:name :gen-demo))))
+                (info (getf r :result)))
+           (check "generation-bound service launches active gen-1 command"
+                  (and (getf r :ok)
+                       (eq (getf info :state) :running)
+                       (string= (getf info :active-generation) "gen-1"))))
+
+         ;; 2. Activate broken gen-bad as trial -> automatic rollback back to gen-1!
+         (let ((act (control-call sock-path
+                                  '(:id 302 :op :activate-generation
+                                    :args (:slot :demo :id "gen-bad" :trial t :max-trial-failures 2)))))
+           (check "activate-generation switches slot :demo to trial gen-bad"
+                  (and (getf act :ok)
+                       (eq (getf (getf act :result) :status) :trial))))
+
+         (check "crashing trial gen-bad automatically rolls back to gen-1 and marks gen-bad :UNHEALTHY"
+                (wait-until
+                 (lambda ()
+                   (let* ((gens (getf (control-call sock-path
+                                                    '(:id 303 :op :list-generations
+                                                      :args (:slot :demo)))
+                                      :result))
+                          (g1 (find "gen-1" gens :key (lambda (g) (getf g :id)) :test #'string=))
+                          (gb (find "gen-bad" gens :key (lambda (g) (getf g :id)) :test #'string=))
+                          (svc (getf (control-call sock-path
+                                                   '(:id 304 :op :inspect-object
+                                                     :args (:kind :service :name :gen-demo)))
+                                     :result)))
+                     (and g1 gb
+                          (getf g1 :active-p)
+                          (getf gb :unhealthy-p)
+                          (eq (getf gb :status) :unhealthy)
+                          (eq (getf svc :state) :running)
+                          (string= (getf svc :active-generation) "gen-1"))))
+                 :timeout 4.0))
+
+         ;; Drain :generation-activated and verify :generation-rolled-back arrived
+         (let ((ev1 (read-control-message gen-sub :timeout-seconds 2.0))
+               (ev2 (read-control-message gen-sub :timeout-seconds 2.0)))
+           (check "generation event stream reports :GENERATION-ACTIVATED then :GENERATION-ROLLED-BACK"
+                  (and (eq (getf ev1 :event) :generation-activated)
+                       (eq (getf ev2 :event) :generation-rolled-back)
+                       (string= (getf (getf ev2 :data) :to) "gen-1"))))
+
+         ;; 3. Activate healthy gen-2 as trial -> automatically promotes after 0.25s grace window!
+         (control-call sock-path
+                       '(:id 305 :op :activate-generation
+                         :args (:slot :demo :id "gen-2" :trial t :grace-seconds 0.25)))
+         (check "healthy trial gen-2 automatically promotes to :KNOWN-GOOD after grace window"
+                (wait-until
+                 (lambda ()
+                   (let* ((gens (getf (control-call sock-path
+                                                    '(:id 306 :op :list-generations
+                                                      :args (:slot :demo)))
+                                      :result))
+                          (g2 (find "gen-2" gens :key (lambda (g) (getf g :id)) :test #'string=)))
+                     (and g2
+                          (getf g2 :active-p)
+                          (getf g2 :known-good-p)
+                          (not (getf g2 :trial-p))
+                          (eq (getf g2 :status) :known-good))))
+                 :timeout 3.0))
+
+         ;; 4. Manual rollback to gen-1
+         (let* ((rb (control-call sock-path
+                                  '(:id 307 :op :rollback-generation
+                                    :args (:slot :demo :id "gen-1"))))
+                (res (getf rb :result)))
+           (check "manual :rollback-generation switches active generation back to gen-1"
+                  (and (getf rb :ok)
+                       (getf res :rolled-back)
+                       (string= (getf res :to) "gen-1"))))
+
+         (control-call sock-path '(:id 308 :op :system-power :args (:action :stop)))
+         (sb-thread:join-thread sup-thread)
+         (setf sup-thread nil))
+    (when gen-sub (close-control-client gen-sub))
+    (when (and sup-thread (sb-thread:thread-alive-p sup-thread))
+      (setf (supervisor-running-p sup) nil)
+      (ignore-errors (sb-thread:join-thread sup-thread)))
+    (when srv (stop-control-server srv))
+    (ignore-errors
+      (sb-ext:run-program "/bin/rm" (list "-rf" tmp-dir) :wait t))
+    (setf *supervisor* nil)))
+
 (format t "~&Results: ~D passed, ~D failed.~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))

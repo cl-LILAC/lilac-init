@@ -60,6 +60,8 @@
          (setsid (if (member :setsid plist) (not (null (getf plist :setsid))) nil))
          (readiness (if (member :readiness plist) (getf plist :readiness) :immediate))
          (readiness-timeout (or (getf plist :readiness-timeout) 15.0))
+         (generation-slot (getf plist :generation-slot))
+         (generation-grace-seconds (getf plist :generation-grace-seconds))
          (restart-policy (or (getf plist :restart-policy) :on-failure))
          (max-restarts (or (getf plist :max-restarts) 5))
          (backoff (or (getf plist :backoff-seconds) 0.5))
@@ -94,6 +96,12 @@
       (error "Manifest service ~S has invalid :readiness: ~S" name readiness))
     (unless (and (realp readiness-timeout) (> readiness-timeout 0))
       (error "Manifest service ~S has invalid :readiness-timeout: ~S" name readiness-timeout))
+    (unless (or (null generation-slot) (symbolp generation-slot))
+      (error "Manifest service ~S has invalid :generation-slot: ~S" name generation-slot))
+    (unless (or (null generation-grace-seconds)
+                (and (realp generation-grace-seconds) (> generation-grace-seconds 0)))
+      (error "Manifest service ~S has invalid :generation-grace-seconds: ~S"
+             name generation-grace-seconds))
     (unless (member restart-policy '(:always :on-failure :never))
       (error "Manifest service ~S has invalid :restart-policy: ~S" name restart-policy))
     (register-service
@@ -112,6 +120,8 @@
                     :setsid setsid
                     :readiness readiness
                     :readiness-timeout readiness-timeout
+                    :generation-slot generation-slot
+                    :generation-grace-seconds generation-grace-seconds
                     :restart-policy restart-policy
                     :max-restarts max-restarts
                     :backoff-seconds backoff

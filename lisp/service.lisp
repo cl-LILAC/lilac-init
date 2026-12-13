@@ -50,6 +50,11 @@
    (ready-p            :initarg :ready-p            :accessor service-ready-p            :initform nil)
    (notify-fifo-path   :initarg :notify-fifo-path   :accessor %service-notify-fifo-path  :initform nil)
    (notify-fd          :initarg :notify-fd          :accessor %service-notify-fd         :initform nil)
+   ;; Per-slot core generation binding (Pillar 2)
+   (generation-slot          :initarg :generation-slot          :accessor service-generation-slot          :initform nil)
+   (generation-grace-seconds :initarg :generation-grace-seconds :accessor service-generation-grace-seconds :initform nil)
+   (active-generation        :initarg :active-generation        :accessor service-active-generation        :initform nil)
+   (trial-promote-deadline   :initarg :trial-promote-deadline   :accessor %service-trial-promote-deadline  :initform nil)
    ;; Live runtime state
    (state              :initarg :state              :accessor service-state              :initform :stopped)
    (pid                :initarg :pid                :accessor service-pid                :initform nil)
@@ -98,6 +103,7 @@
                                  user group env clear-env working-dir
                                  (stdio :pipe) (setsid nil)
                                  (readiness :immediate) (readiness-timeout 15.0)
+                                 generation-slot generation-grace-seconds
                                  (autostart t)
                                  (restart-policy :on-failure)
                                  (max-restarts 5)
@@ -121,6 +127,8 @@
                    :setsid ,setsid
                    :readiness ,readiness
                    :readiness-timeout ,readiness-timeout
+                   :generation-slot ',generation-slot
+                   :generation-grace-seconds ,generation-grace-seconds
                    :autostart ,autostart
                    :restart-policy ,restart-policy
                    :max-restarts ,max-restarts
@@ -143,6 +151,8 @@
           :stdio (service-stdio svc)
           :readiness (service-readiness svc)
           :ready-p (service-ready-p svc)
+          :generation-slot (service-generation-slot svc)
+          :active-generation (service-active-generation svc)
           :autostart (service-autostart svc)
           :state (service-state svc)
           :pid (service-pid svc)

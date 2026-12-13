@@ -59,9 +59,12 @@
            (manifest (or manifest-path
                          (cmdline-value cmdline "lilac.manifest")
                          *default-manifest-path*))
+           (gen-root (cmdline-value cmdline "lilac.generations_root"))
            (ctrl-dev (or control-dev
                          (%detect-default-control-dev cmdline)))
            (sock-path (or socket-path *default-control-socket-path*)))
+      (when gen-root
+        (setf *generations-root* gen-root))
       ;; 3. Basic host setup & signal handlers
       (set-system-hostname hostname)
       (bring-up-loopback)
@@ -159,14 +162,15 @@
 
 (defun %shortcut->control-request (arg)
   (cond
-    ((string-equal arg "ping")     '(:id 1 :op :ping :args nil))
-    ((string-equal arg "list")     '(:id 1 :op :list-services :args nil))
-    ((string-equal arg "faults")   '(:id 1 :op :list-faults :args nil))
-    ((string-equal arg "logs")     '(:id 1 :op :recent-logs :args (:limit 50)))
-    ((string-equal arg "poweroff") '(:id 1 :op :system-power :args (:action :poweroff)))
-    ((string-equal arg "reboot")   '(:id 1 :op :system-power :args (:action :reboot)))
-    ((string-equal arg "halt")     '(:id 1 :op :system-power :args (:action :halt)))
-    ((string-equal arg "stop")     '(:id 1 :op :system-power :args (:action :stop)))
+    ((string-equal arg "ping")        '(:id 1 :op :ping :args nil))
+    ((string-equal arg "list")        '(:id 1 :op :list-services :args nil))
+    ((string-equal arg "faults")      '(:id 1 :op :list-faults :args nil))
+    ((string-equal arg "logs")        '(:id 1 :op :recent-logs :args (:limit 50)))
+    ((string-equal arg "generations") '(:id 1 :op :list-generations :args nil))
+    ((string-equal arg "poweroff")    '(:id 1 :op :system-power :args (:action :poweroff)))
+    ((string-equal arg "reboot")      '(:id 1 :op :system-power :args (:action :reboot)))
+    ((string-equal arg "halt")        '(:id 1 :op :system-power :args (:action :halt)))
+    ((string-equal arg "stop")        '(:id 1 :op :system-power :args (:action :stop)))
     (t
      (let ((form (%safe-parse-sexp-line arg)))
        (if (and (listp form) (getf form :id))
@@ -179,6 +183,7 @@
         (socket-path nil)
         (control-dev nil)
         (manifest-path nil)
+        (generations-root nil)
         (console nil)
         (ctl-expr nil)
         (i 0)
@@ -191,7 +196,8 @@
           ((string= a "--console")     (setf console t))
           ((string= a "--socket")      (incf i) (setf socket-path (nth i argv)))
           ((string= a "--control-dev") (incf i) (setf control-dev (nth i argv)))
-          ((string= a "--manifest")    (incf i) (setf manifest-path (nth i argv)))
+          ((string= a "--manifest")         (incf i) (setf manifest-path (nth i argv)))
+          ((string= a "--generations-root") (incf i) (setf generations-root (nth i argv)))
           ((string= a "--ctl")
            (setf mode :ctl)
            (incf i) (setf socket-path (nth i argv))
@@ -203,6 +209,7 @@
           :socket-path socket-path
           :control-dev control-dev
           :manifest-path manifest-path
+          :generations-root generations-root
           :console console
           :ctl-expr ctl-expr)))
 
@@ -232,6 +239,8 @@
              (format *error-output* "cl-init --ctl error: ~A~%" c)
              (sb-ext:exit :code 2))))
         (:serve
+         (when (getf opts :generations-root)
+           (setf *generations-root* (getf opts :generations-root)))
          (cl-init-main :dry-run t
                        :serve t
                        :socket-path (getf opts :socket-path)

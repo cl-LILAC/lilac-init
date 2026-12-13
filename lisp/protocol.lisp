@@ -92,10 +92,29 @@ REQUEST is a plist of (:id <int> :op <keyword> :args <plist>)."
              (%ok-response id (mapcar #'log-record->plist
                                       (recent-logs :limit limit :subsystem sub)))))
           (:subscribe-events
-           (let ((topics (or (getf args :topics) '(:service :log :uevent))))
+           (let ((topics (or (getf args :topics) '(:service :log :uevent :generation))))
              (when client
                (setf (slot-value client 'subscribed-topics) topics))
              (%ok-response id (list :subscribed topics))))
+          (:list-generations
+           (%ok-response id (list-generations :slot (getf args :slot))))
+          (:activate-generation
+           (let ((trial (if (member :trial args) (not (null (getf args :trial))) t)))
+             (%ok-response id (activate-generation (getf args :slot)
+                                                   (getf args :id)
+                                                   :trial trial
+                                                   :grace-seconds (getf args :grace-seconds)
+                                                   :max-trial-failures (getf args :max-trial-failures)
+                                                   :supervisor supervisor))))
+          (:rollback-generation
+           (%ok-response id (rollback-generation (getf args :slot)
+                                                 :id (getf args :id)
+                                                 :reason :manual-rollback
+                                                 :supervisor supervisor)))
+          (:confirm-generation-healthy
+           (%ok-response id (confirm-generation-healthy (getf args :slot)
+                                                        :reason :explicit-confirm
+                                                        :supervisor supervisor)))
           (:system-power
            (let ((action (or (getf args :action) :stop)))
              (unless (member action '(:stop :reboot :poweroff :halt :suspend))
@@ -111,6 +130,8 @@ REQUEST is a plist of (:id <int> :op <keyword> :args <plist>)."
           (otherwise
            (%err-response id :unknown-op
                           (format nil "Unsupported control op ~S" op))))
+      (generation-error (c)
+        (%err-response id (generation-error-code c) (generation-error-message c)))
       (service-not-found (c)
         (%err-response id :service-not-found (princ-to-string c)))
       (service-error (c)
