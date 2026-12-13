@@ -12,6 +12,13 @@
 ;;; ---------------------------------------------------------------------------
 
 (defparameter *default-manifest-path* "/etc/lilac/services.lisp")
+(defparameter *default-manifest-dir* "/etc/lilac/services.d")
+
+(defvar *active-manifest-path* nil
+  "Active manifest file path configured at startup (NIL falls back to *DEFAULT-MANIFEST-PATH*).")
+
+(defvar *active-manifest-dir* nil
+  "Active drop-in manifest directory configured at startup (NIL falls back to *DEFAULT-MANIFEST-DIR*).")
 
 (defun %extract-service-plist (form)
   (cond
@@ -44,7 +51,9 @@
       (and (stringp val) (> (length val) 0))
       (and (integerp val) (>= val 0))))
 
-(defun %validate-and-register-manifest-entry (form)
+(defun %validate-manifest-entry (form)
+  "Validate pure-data manifest FORM and return a normalized service descriptor plist
+without mutating *SERVICES*."
   (let* ((plist (%extract-service-plist form))
          (name (getf plist :name))
          (command (getf plist :command))
@@ -104,47 +113,60 @@
              name generation-grace-seconds))
     (unless (member restart-policy '(:always :on-failure :never))
       (error "Manifest service ~S has invalid :restart-policy: ~S" name restart-policy))
-    (register-service
-     (make-instance 'service
-                    :name name
-                    :command command
-                    :dependencies deps
-                    :wants wants
-                    :after after
-                    :user user
-                    :group group
-                    :env env
-                    :clear-env clear-env
-                    :working-dir working-dir
-                    :stdio stdio
-                    :setsid setsid
-                    :readiness readiness
-                    :readiness-timeout readiness-timeout
-                    :generation-slot generation-slot
-                    :generation-grace-seconds generation-grace-seconds
-                    :restart-policy restart-policy
-                    :max-restarts max-restarts
-                    :backoff-seconds backoff
-                    :description description
-                    :cgroup cgroup
-                    :autostart autostart))))
+    (list :name name
+          :command command
+          :dependencies deps
+          :wants wants
+          :after after
+          :user user
+          :group group
+          :env env
+          :clear-env clear-env
+          :working-dir working-dir
+          :stdio stdio
+          :setsid setsid
+          :readiness readiness
+          :readiness-timeout readiness-timeout
+          :generation-slot generation-slot
+          :generation-grace-seconds generation-grace-seconds
+          :restart-policy restart-policy
+          :max-restarts max-restarts
+          :backoff-seconds backoff
+          :description description
+          :cgroup cgroup
+          :autostart autostart)))
+
+(defun %descriptor->service (descriptor)
+  (apply #'make-instance 'service descriptor))
+
+(defun %parse-manifest-stream (stream)
+  "Read and validate all service descriptors from STREAM with *READ-EVAL* strictly NIL.
+Does not mutate *SERVICES*."
+  (let ((*read-eval* nil)
+        (*package* (find-package :cl-init))
+        (descriptors '()))
+    (loop for form = (read stream nil :eof)
+          until (eq form :eof)
+          do (push (%validate-manifest-entry form) descriptors))
+    (nreverse descriptors)))
+
+(defun %parse-manifest-file (path)
+  (with-open-file (in path :direction :input :external-format :utf-8)
+    (%parse-manifest-stream in)))
 
 (defun load-service-manifest-stream (stream &key (source-label "<stream>"))
   "Read pure-data service specs from STREAM with *READ-EVAL* strictly NIL.
 Returns the list of registered SERVICE instances."
-  (let ((*read-eval* nil)
-        (*package* (find-package :cl-init))
-        (loaded '()))
-    (loop for form = (read stream nil :eof)
-          until (eq form :eof)
-          do (push (%validate-and-register-manifest-entry form) loaded))
-    (let ((services (nreverse loaded)))
-      (record-log :info :init
-                  (format nil "Loaded ~D service~:P from manifest ~A"
-                          (length services) source-label)
-                  :data (list :source source-label
-                              :services (mapcar #'service-name services)))
-      services)))
+  (let* ((descriptors (%parse-manifest-stream stream))
+         (services (mapcar (lambda (desc)
+                             (register-service (%descriptor->service desc)))
+                           descriptors)))
+    (record-log :info :init
+                (format nil "Loaded ~D service~:P from manifest ~A"
+                        (length services) source-label)
+                :data (list :source source-label
+                            :services (mapcar #'service-name services)))
+    services))
 
 (defun load-service-manifest-string (text &key (source-label "<string>"))
   (with-input-from-string (in text)
@@ -164,3 +186,136 @@ IF-DOES-NOT-EXIST may be :WARN (default, returns NIL) or :ERROR."
          nil)
         (:error
          (error "Service manifest not found: ~A" path)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Drop-in Manifest Directory Loader (/etc/lilac/services.d/*.lisp) & Reload
+;;; ---------------------------------------------------------------------------
+
+(defun %manifest-directory-p (path)
+  (handler-case
+      (sb-posix:s-isdir (sb-posix:stat-mode (sb-posix:stat path)))
+    (error () nil)))
+
+(defun %manifest-lisp-filename-p (name)
+  (and (stringp name)
+       (> (length name) 5)
+       (char/= (char name 0) #\.)
+       (string= name ".lisp" :start1 (- (length name) 5))))
+
+(defun %join-dir-entry (dir-str name)
+  (let ((trimmed (string-right-trim "/" dir-str)))
+    (if (zerop (length trimmed))
+        (format nil "/~A" name)
+        (format nil "~A/~A" trimmed name))))
+
+(defun %list-manifest-dir-files (dir)
+  "List *.lisp files in DIR using POSIX opendir/readdir, sorted lexicographically
+with STRING<, skipping dotfiles and subdirectories."
+  (let ((dir-str (cond
+                   ((stringp dir) dir)
+                   ((pathnamep dir) (namestring dir))
+                   (t nil))))
+    (when (and dir-str (> (length dir-str) 0) (%manifest-directory-p dir-str))
+      (let ((names '()))
+        (handler-case
+            (let ((d (sb-posix:opendir dir-str)))
+              (unwind-protect
+                   (loop for ent = (sb-posix:readdir d)
+                         until (sb-alien:null-alien ent)
+                         do (let ((name (sb-posix:dirent-name ent)))
+                              (when (%manifest-lisp-filename-p name)
+                                (let ((full (%join-dir-entry dir-str name)))
+                                  (unless (%manifest-directory-p full)
+                                    (push name names))))))
+                (sb-posix:closedir d)))
+          (error (c)
+            (record-log :error :manifest
+                        (format nil "Failed to scan manifest directory ~A: ~A" dir-str c)
+                        :data (list :dir dir-str :error (princ-to-string c)))
+            (return-from %list-manifest-dir-files nil)))
+        (mapcar (lambda (name) (%join-dir-entry dir-str name))
+                (sort names #'string<))))))
+
+(defun load-service-manifest-dir (&key (dir *default-manifest-dir*))
+  "Load all sorted *.lisp drop-in manifests from DIR using the strict pure-data parser.
+Malformed drop-in files are contained and logged via :ERROR :MANIFEST without preventing
+other drop-ins or PID 1 from loading. Returns the list of registered service names."
+  (let ((files (%list-manifest-dir-files dir))
+        (registered '()))
+    (dolist (file files)
+      (handler-case
+          (let ((services (load-service-manifest :path file :if-does-not-exist :error)))
+            (dolist (svc services)
+              (push (service-name svc) registered)))
+        (error (c)
+          (record-log :error :manifest
+                      (format nil "Failed to load drop-in manifest ~A: ~A" file c)
+                      :data (list :path file :error (princ-to-string c))))))
+    (nreverse registered)))
+
+(defun %service-stopped-no-pid-p (svc)
+  (and (eq (service-state svc) :stopped)
+       (null (service-pid svc))
+       (not (and (service-process svc)
+                 (ignore-errors (sb-ext:process-alive-p (service-process svc)))))))
+
+(defun reload-service-manifests (&key (path *default-manifest-path*) (dir *default-manifest-dir*))
+  "Non-disruptively reload declarative manifests from PATH and drop-in directory DIR.
+Parses each file into pure-data descriptors before mutating *SERVICES*:
+- Unregistered services are registered (collected in :ADDED).
+- Registered :STOPPED services with no live PID are updated cleanly (:UPDATED).
+- Active services (:RUNNING, :STARTING, :WAITING, :STOPPING, etc.) are left untouched (:SKIPPED-ACTIVE)."
+  (let ((by-name (make-hash-table :test #'eq))
+        (order '()))
+    (flet ((ingest-file (file)
+             (handler-case
+                 (let ((descriptors (%parse-manifest-file file)))
+                   (dolist (desc descriptors)
+                     (let ((name (getf desc :name)))
+                       (unless (gethash name by-name)
+                         (push name order))
+                       (setf (gethash name by-name) desc))))
+               (error (c)
+                 (record-log :error :manifest
+                             (format nil "Failed to parse manifest ~A during reload: ~A" file c)
+                             :data (list :path file :error (princ-to-string c)))))))
+      (when (and path
+                 (or (stringp path) (pathnamep path))
+                 (probe-file path)
+                 (not (%manifest-directory-p (if (pathnamep path) (namestring path) path))))
+        (ingest-file path))
+      (dolist (file (%list-manifest-dir-files dir))
+        (ingest-file file)))
+    (let ((added '())
+          (updated '())
+          (skipped-active '()))
+      (dolist (name (nreverse order))
+        (let ((desc (gethash name by-name))
+              (existing (find-service name)))
+          (cond
+            ((null existing)
+             (register-service (%descriptor->service desc))
+             (push name added))
+            ((%service-stopped-no-pid-p existing)
+             (register-service (%descriptor->service desc))
+             (push name updated))
+            (t
+             (push name skipped-active)))))
+      (let ((added (nreverse added))
+            (updated (nreverse updated))
+            (skipped-active (nreverse skipped-active))
+            (total (hash-table-count *services*)))
+        (record-log :info :manifest
+                    (format nil "Reloaded manifests (added=~D updated=~D skipped-active=~D total=~D)"
+                            (length added) (length updated) (length skipped-active) total)
+                    :data (list :path path
+                                :dir dir
+                                :added added
+                                :updated updated
+                                :skipped-active skipped-active
+                                :total total))
+        (list :reloaded t
+              :added added
+              :updated updated
+              :skipped-active skipped-active
+              :total total)))))

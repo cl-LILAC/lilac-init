@@ -1033,5 +1033,201 @@
             (string= (replace-subvol-mount-option nil "@snapshots/os-002")
                      "subvol=@snapshots/os-002")))
 
+;;; ===========================================================================
+;;; Part F: Drop-in Manifest Directory & Non-Disruptive :reload-manifests RPC
+;;; ===========================================================================
+
+(format t "~&Running drop-in manifest directory & live :reload-manifests tests...~%")
+
+;; 1. CLI shortcut & --manifest-dir flag parsing
+(check "CLI shortcut \"reload\" maps to :reload-manifests"
+       (equal (cl-init::%shortcut->control-request "reload")
+              '(:id 1 :op :reload-manifests :args nil)))
+
+(let ((opts (cl-init::%parse-cli-args
+             '("--serve" "--manifest" "/tmp/a.lisp" "--manifest-dir" "/tmp/services.d"))))
+  (check "%parse-cli-args parses --manifest-dir alongside --manifest"
+         (and (eq (getf opts :mode) :serve)
+              (string= (getf opts :manifest-path) "/tmp/a.lisp")
+              (string= (getf opts :manifest-dir) "/tmp/services.d"))))
+
+;; 2. Unit test: load-service-manifest-dir sorted loading & malformed drop-in containment
+(clear-services)
+(setf *log-ring* (make-log-ring :capacity 256))
+
+(let* ((tmp-dir (format nil "/tmp/cl-init-dropin-unit-~D" (sb-posix:getpid)))
+       (subdir (format nil "~A/25-subdir.lisp" tmp-dir)))
+  (flet ((write-text (rel text)
+           (let ((p (format nil "~A/~A" tmp-dir rel)))
+             (ensure-directories-exist p)
+             (with-open-file (out p :direction :output :if-exists :supersede :external-format :utf-8)
+               (write-string text out)))))
+    (unwind-protect
+         (progn
+           (ensure-directories-exist (format nil "~A/x" subdir))
+           (write-text "30-zeta.lisp"
+                       "(:name :dropin-zeta :command (\"/bin/true\") :autostart nil :description \"zeta\")")
+           (write-text "10-alpha.lisp"
+                       "(:name :dropin-alpha :command (\"/bin/true\") :autostart nil :description \"alpha\")")
+           (write-text "20-broken.lisp"
+                       "(:name :dropin-poison :command (\"/bin/true\"))
+                        (:name #.(+ 1 2) :command (\"/bin/true\"))")
+           (write-text ".05-hidden.lisp"
+                       "(:name :dropin-hidden :command (\"/bin/true\"))")
+           (write-text "25-subdir.lisp/nested.lisp"
+                       "(:name :dropin-nested :command (\"/bin/true\"))")
+           (write-text "README.txt"
+                       "(:name :dropin-readme :command (\"/bin/true\"))")
+           (let ((loaded (load-service-manifest-dir :dir tmp-dir))
+                 (manifest-logs (recent-logs :limit 50 :subsystem :manifest)))
+             (check "load-service-manifest-dir loads *.lisp sorted, skipping dotfiles/subdirs/non-lisp and containing malformed drop-in"
+                    (equal loaded '(:dropin-alpha :dropin-zeta)))
+             (check "malformed drop-in does not partially register services and valid siblings remain registered"
+                    (and (not (null (find-service :dropin-alpha)))
+                         (not (null (find-service :dropin-zeta)))
+                         (null (find-service :dropin-poison))
+                         (null (find-service :dropin-hidden))
+                         (null (find-service :dropin-nested))
+                         (null (find-service :dropin-readme))))
+             (check "malformed drop-in logs :ERROR under :MANIFEST subsystem"
+                    (not (null (find :error manifest-logs :key #'log-record-level)))))
+           (check "load-service-manifest-dir returns NIL cleanly for missing directory"
+                  (null (load-service-manifest-dir :dir (format nil "~A/does-not-exist" tmp-dir)))))
+      (ignore-errors
+        (sb-ext:run-program "/bin/rm" (list "-rf" tmp-dir) :wait t)))))
+
+;; 3. Live Unix socket integration test: (:op :reload-manifests)
+(clear-services)
+(setf *log-ring* (make-log-ring :capacity 1024))
+
+(let* ((tmp-dir (format nil "/tmp/cl-init-reload-~D" (sb-posix:getpid)))
+       (manifest-path (format nil "~A/services.lisp" tmp-dir))
+       (manifest-dir (format nil "~A/services.d" tmp-dir))
+       (sock-path (format nil "~A/ctl.sock" tmp-dir))
+       (srv nil)
+       (sup nil)
+       (sup-thread nil))
+  (flet ((write-file (path text)
+           (ensure-directories-exist path)
+           (with-open-file (out path :direction :output :if-exists :supersede :external-format :utf-8)
+             (write-string text out))))
+    (unwind-protect
+         (progn
+           (ensure-directories-exist (format nil "~A/x" manifest-dir))
+           (write-file manifest-path
+                       "(:name :reload-running
+                         :command (\"/bin/sh\" \"-c\" \"exec sleep 30\")
+                         :autostart nil
+                         :description \"v1-running\")
+                        (:name :reload-stopped
+                         :command (\"/bin/sh\" \"-c\" \"echo v1-stopped\")
+                         :autostart nil
+                         :description \"v1-stopped\")")
+           (load-service-manifest :path manifest-path :if-does-not-exist :error)
+           (load-service-manifest-dir :dir manifest-dir)
+
+           (setf srv (start-control-server sock-path)
+                 sup (make-supervisor :socket-server srv :tick-seconds 0.01))
+           (setf *supervisor* sup)
+           (setf sup-thread
+                 (sb-thread:make-thread
+                  (lambda ()
+                    (let ((*active-manifest-path* manifest-path)
+                          (*active-manifest-dir* manifest-dir))
+                      (run-supervisor sup)))
+                  :name "cl-init-reload-test-supervisor"))
+           (wait-until (lambda () (supervisor-running-p sup)) :timeout 2.0)
+
+           ;; Start :reload-running and record its live PID
+           (let* ((st-resp (control-call sock-path
+                                         '(:id 401 :op :start-service :args (:name :reload-running))))
+                  (pid1 (getf (getf st-resp :result) :pid)))
+             (check "live reload test starts :reload-running with valid PID"
+                    (and (getf st-resp :ok)
+                         (eq (getf (getf st-resp :result) :state) :running)
+                         (integerp pid1)
+                         (> pid1 0)))
+
+             ;; Update main manifest, add new drop-in, and add a malformed drop-in
+             (write-file manifest-path
+                         "(:name :reload-running
+                           :command (\"/bin/sh\" \"-c\" \"exec sleep 60\")
+                           :autostart nil
+                           :description \"v2-running\")
+                          (:name :reload-stopped
+                           :command (\"/bin/sh\" \"-c\" \"echo v2-stopped; exec sleep 30\")
+                           :autostart nil
+                           :description \"v2-stopped\")")
+             (write-file (format nil "~A/10-new-dropin.lisp" manifest-dir)
+                         "(:name :reload-new
+                           :command (\"/bin/sh\" \"-c\" \"echo hello-from-reload-new; exec sleep 30\")
+                           :autostart nil
+                           :description \"brand-new-dropin\")")
+             (write-file (format nil "~A/20-bad-dropin.lisp" manifest-dir)
+                         "(:name :reload-bad :command (\"/bin/true\") :readiness :bogus)")
+
+             ;; Trigger non-disruptive reload via Unix socket
+             (let* ((rel-resp (control-call sock-path '(:id 402 :op :reload-manifests :args nil)))
+                    (res (getf rel-resp :result)))
+               (check "Unix socket :reload-manifests adds new drop-in, updates :stopped, skips :running, contains bad drop-in"
+                      (and (getf rel-resp :ok)
+                           (eq (getf res :reloaded) t)
+                           (equal (getf res :added) '(:reload-new))
+                           (equal (getf res :updated) '(:reload-stopped))
+                           (equal (getf res :skipped-active) '(:reload-running))
+                           (eql (getf res :total) 3))))
+
+             ;; Verify :reload-running is completely untouched with the exact same PID
+             (let* ((insp-run (control-call sock-path
+                                            '(:id 403 :op :inspect-object
+                                              :args (:kind :service :name :reload-running))))
+                    (info (getf insp-run :result)))
+               (check ":reload-manifests leaves :running service untouched with identical PID and config"
+                      (and (getf insp-run :ok)
+                           (eq (getf info :state) :running)
+                           (eql (getf info :pid) pid1)
+                           (string= (getf info :description) "v1-running"))))
+
+             ;; Verify :reload-stopped was updated cleanly
+             (let* ((insp-stop (control-call sock-path
+                                             '(:id 404 :op :inspect-object
+                                               :args (:kind :service :name :reload-stopped))))
+                    (info (getf insp-stop :result)))
+               (check ":reload-manifests updates :stopped service definition cleanly"
+                      (and (getf insp-stop :ok)
+                           (eq (getf info :state) :stopped)
+                           (string= (getf info :description) "v2-stopped"))))
+
+             ;; Start newly imported :reload-new service over Unix socket
+             (let* ((new-resp (control-call sock-path
+                                            '(:id 405 :op :start-service :args (:name :reload-new))))
+                    (info (getf new-resp :result)))
+               (check "newly reloaded drop-in service starts cleanly over control socket"
+                      (and (getf new-resp :ok)
+                           (eq (getf info :state) :running)
+                           (integerp (getf info :pid))
+                           (> (getf info :pid) 0)))
+               (check "newly reloaded drop-in service stdout captured in :recent-logs"
+                      (wait-until
+                       (lambda ()
+                         (let* ((lr (control-call sock-path
+                                                  '(:id 406 :op :recent-logs
+                                                    :args (:limit 30 :subsystem :reload-new))))
+                                (msgs (mapcar (lambda (r) (getf r :message)) (getf lr :result))))
+                           (member "hello-from-reload-new" msgs :test #'string=)))
+                       :timeout 2.0))))
+
+           ;; Shut down test supervisor cleanly
+           (control-call sock-path '(:id 407 :op :system-power :args (:action :stop)))
+           (sb-thread:join-thread sup-thread)
+           (setf sup-thread nil))
+      (when (and sup-thread (sb-thread:thread-alive-p sup-thread))
+        (setf (supervisor-running-p sup) nil)
+        (ignore-errors (sb-thread:join-thread sup-thread)))
+      (when srv (stop-control-server srv))
+      (ignore-errors
+        (sb-ext:run-program "/bin/rm" (list "-rf" tmp-dir) :wait t))
+      (setf *supervisor* nil))))
+
 (format t "~&Results: ~D passed, ~D failed.~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))

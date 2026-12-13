@@ -38,7 +38,7 @@
       (when action
         (return action)))))
 
-(defun %boot-pid1 (&key socket-path control-dev manifest-path)
+(defun %boot-pid1 (&key socket-path control-dev manifest-path manifest-dir)
   "Full Linux PID 1 early boot, service startup, supervision, and clean power transition."
   (sb-ext:disable-debugger)
   (setf *boot-monotonic-seconds* (%monotonic-seconds))
@@ -60,6 +60,9 @@
            (manifest (or manifest-path
                          (cmdline-value cmdline "lilac.manifest")
                          *default-manifest-path*))
+           (manifest-d (or manifest-dir
+                           (cmdline-value cmdline "lilac.manifest_dir")
+                           *default-manifest-dir*))
            (gen-root (cmdline-value cmdline "lilac.generations_root"))
            (ctrl-dev (or control-dev
                          (%detect-default-control-dev cmdline)))
@@ -72,7 +75,9 @@
       (install-pid1-signal-handlers :pid 1)
       ;; 4. Control server (/run/cl-init/control.sock + optional serial/virtio-serial bridge)
       ;;    plus kernel hotplug netlink uevent monitor
-      (let* ((srv (start-control-server sock-path))
+      (let* ((*active-manifest-path* manifest)
+             (*active-manifest-dir* manifest-d)
+             (srv (start-control-server sock-path))
              (umon (open-uevent-monitor))
              (sup (make-supervisor :socket-server srv
                                    :uevent-monitor umon
@@ -81,12 +86,17 @@
         (setf *supervisor* sup)
         (when ctrl-dev
           (attach-control-serial srv ctrl-dev))
-        ;; 5. Load declarative boot manifest & start autostart services
+        ;; 5. Load declarative boot manifest + drop-in directory & start autostart services
         (handler-case
             (load-service-manifest :path manifest :if-does-not-exist :warn)
           (error (c)
             (record-log :error :init
                         (format nil "Failed to load manifest ~A: ~A" manifest c))))
+        (handler-case
+            (load-service-manifest-dir :dir manifest-d)
+          (error (c)
+            (record-log :error :manifest
+                        (format nil "Failed to load manifest dir ~A: ~A" manifest-d c))))
         (handler-case
             (start-autostart-services sup)
           (error (c)
@@ -114,7 +124,7 @@
                   (setf *supervisor* nil))))
           (execute-power-action (or action :poweroff) :pid 1))))))
 
-(defun cl-init-main (&key dry-run socket-path control-dev manifest-path
+(defun cl-init-main (&key dry-run socket-path control-dev manifest-path manifest-dir
                           (serve nil) (console nil) (initrd nil))
   "Programmatic entrypoint for cl-init.
 - When PID == 1 and DRY-RUN is NIL:
@@ -131,7 +141,8 @@
       ((and (= pid 1) (not dry-run))
        (%boot-pid1 :socket-path socket-path
                    :control-dev control-dev
-                   :manifest-path manifest-path))
+                   :manifest-path manifest-path
+                   :manifest-dir manifest-dir))
       ((not serve)
        (record-log :info :init
                    (format nil "cl-init starting (pid=~D dry-run=~A serve=NIL)"
@@ -141,25 +152,29 @@
                pid (hash-table-count *services*))
        :dry-run-ok)
       (t
-       (setf *boot-monotonic-seconds* (%monotonic-seconds))
-       (record-log :info :init
-                   (format nil "cl-init serving in non-PID-1 mode (pid=~D)" pid)
-                   :data (list :pid pid :dry-run (not (null dry-run)) :serve t))
-       (when manifest-path
-         (load-service-manifest :path manifest-path :if-does-not-exist :error))
-       (let* ((path (or socket-path
-                        (format nil "/tmp/cl-init-~D.sock" pid)))
-              (srv (start-control-server path))
-              (sup (make-supervisor :socket-server srv :tick-seconds 0.05)))
-         (setf *supervisor* sup)
-         (install-pid1-signal-handlers :pid pid)
-         (when control-dev
-           (attach-control-serial srv control-dev))
-         (start-autostart-services sup)
-         (unwind-protect
-              (run-supervisor sup)
-           (stop-control-server srv)
-           (setf *supervisor* nil)))))))
+       (let ((*active-manifest-path* (or manifest-path *active-manifest-path* *default-manifest-path*))
+             (*active-manifest-dir* (or manifest-dir *active-manifest-dir* *default-manifest-dir*)))
+         (setf *boot-monotonic-seconds* (%monotonic-seconds))
+         (record-log :info :init
+                     (format nil "cl-init serving in non-PID-1 mode (pid=~D)" pid)
+                     :data (list :pid pid :dry-run (not (null dry-run)) :serve t))
+         (when manifest-path
+           (load-service-manifest :path manifest-path :if-does-not-exist :error))
+         (when (or manifest-path manifest-dir)
+           (load-service-manifest-dir :dir *active-manifest-dir*))
+         (let* ((path (or socket-path
+                          (format nil "/tmp/cl-init-~D.sock" pid)))
+                (srv (start-control-server path))
+                (sup (make-supervisor :socket-server srv :tick-seconds 0.05)))
+           (setf *supervisor* sup)
+           (install-pid1-signal-handlers :pid pid)
+           (when control-dev
+             (attach-control-serial srv control-dev))
+           (start-autostart-services sup)
+           (unwind-protect
+                (run-supervisor sup)
+             (stop-control-server srv)
+             (setf *supervisor* nil))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Standalone CLI helper (--ctl / --serve / --dry-run / PID 1 auto-detect)
@@ -172,6 +187,7 @@
     ((string-equal arg "faults")      '(:id 1 :op :list-faults :args nil))
     ((string-equal arg "logs")        '(:id 1 :op :recent-logs :args (:limit 50)))
     ((string-equal arg "generations") '(:id 1 :op :list-generations :args nil))
+    ((string-equal arg "reload")      '(:id 1 :op :reload-manifests :args nil))
     ((string-equal arg "poweroff")    '(:id 1 :op :system-power :args (:action :poweroff)))
     ((string-equal arg "reboot")      '(:id 1 :op :system-power :args (:action :reboot)))
     ((string-equal arg "halt")        '(:id 1 :op :system-power :args (:action :halt)))
@@ -188,6 +204,7 @@
         (socket-path nil)
         (control-dev nil)
         (manifest-path nil)
+        (manifest-dir nil)
         (generations-root nil)
         (console nil)
         (ctl-expr nil)
@@ -202,6 +219,7 @@
           ((string= a "--socket")      (incf i) (setf socket-path (nth i argv)))
           ((string= a "--control-dev") (incf i) (setf control-dev (nth i argv)))
           ((string= a "--manifest")         (incf i) (setf manifest-path (nth i argv)))
+          ((string= a "--manifest-dir")     (incf i) (setf manifest-dir (nth i argv)))
           ((string= a "--generations-root") (incf i) (setf generations-root (nth i argv)))
           ((string= a "--ctl")
            (setf mode :ctl)
@@ -214,6 +232,7 @@
           :socket-path socket-path
           :control-dev control-dev
           :manifest-path manifest-path
+          :manifest-dir manifest-dir
           :generations-root generations-root
           :console console
           :ctl-expr ctl-expr)))
@@ -231,8 +250,8 @@
       (case mode
         (:help
          (format t "Usage: cl-init [--dry-run | --serve | --ctl SOCKET EXPR]~%")
-         (format t "  --serve [--socket PATH] [--control-dev DEV] [--manifest FILE] [--console]~%")
-         (format t "  --ctl SOCKET (ping|list|faults|logs|poweroff|reboot|'<sexp>')~%")
+         (format t "  --serve [--socket PATH] [--control-dev DEV] [--manifest FILE] [--manifest-dir DIR] [--console]~%")
+         (format t "  --ctl SOCKET (ping|list|faults|logs|reload|poweroff|reboot|'<sexp>')~%")
          (sb-ext:exit :code 0))
         (:ctl
          (handler-case
@@ -252,6 +271,7 @@
                        :socket-path (getf opts :socket-path)
                        :control-dev (getf opts :control-dev)
                        :manifest-path (getf opts :manifest-path)
+                       :manifest-dir (getf opts :manifest-dir)
                        :console (getf opts :console))
          (sb-ext:exit :code 0))
         (otherwise

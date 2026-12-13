@@ -41,6 +41,10 @@ REQUEST is a plist of (:id <int> :op <keyword> :args <plist>)."
                                                       0))))
           (:list-services
            (%ok-response id (mapcar #'service->plist (list-services))))
+          (:reload-manifests
+           (let ((path (or (getf args :path) *active-manifest-path* *default-manifest-path*))
+                 (dir  (or (getf args :dir)  *active-manifest-dir*  *default-manifest-dir*)))
+             (%ok-response id (reload-service-manifests :path path :dir dir))))
           (:inspect-object
            (let ((kind (getf args :kind))
                  (name (getf args :name)))

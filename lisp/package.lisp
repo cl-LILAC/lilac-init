@@ -111,8 +111,13 @@
    #:poll-uevent-monitor
    ;; Declarative boot manifest loader
    #:*default-manifest-path*
+   #:*default-manifest-dir*
+   #:*active-manifest-path*
+   #:*active-manifest-dir*
    #:load-service-manifest
    #:load-service-manifest-string
+   #:load-service-manifest-dir
+   #:reload-service-manifests
    ;; Per-slot core generations & automatic rollback
    #:*generations-root*
    #:generation-error
