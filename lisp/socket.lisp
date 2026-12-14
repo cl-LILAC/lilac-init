@@ -18,6 +18,55 @@
 (defconstant +msg-dontwait+ #x40)
 (defconstant +msg-nosignal+ #x4000)
 
+;;; Linux SO_PEERCRED (<sys/socket.h>, portable across x86_64/aarch64/i686 Linux)
+(defconstant +sol-socket+ 1)
+(defconstant +so-peercred+ 17)
+(defconstant +ucred-invalid-id+ #xffffffff)
+
+(sb-alien:define-alien-type ucred
+    (sb-alien:struct ucred
+      (pid (sb-alien:signed 32))
+      (uid (sb-alien:unsigned 32))
+      (gid (sb-alien:unsigned 32))))
+
+(sb-alien:define-alien-routine ("getsockopt" %c-getsockopt-ucred) sb-alien:int
+  (fd      sb-alien:int)
+  (level   sb-alien:int)
+  (optname sb-alien:int)
+  (optval  (* ucred))
+  (optlen  (* (sb-alien:unsigned 32))))
+
+(defun socket-peer-credentials (fd-or-socket)
+  "Query Linux SO_PEERCRED on FD-OR-SOCKET (file descriptor or SB-BSD-SOCKETS:SOCKET).
+Returns (VALUES pid uid gid) on success, or (VALUES NIL NIL NIL) on failure."
+  (let ((fd (cond
+              ((integerp fd-or-socket) fd-or-socket)
+              ((typep fd-or-socket 'sb-bsd-sockets:socket)
+               (ignore-errors (sb-bsd-sockets:socket-file-descriptor fd-or-socket)))
+              (t nil))))
+    (unless (and (integerp fd) (>= fd 0))
+      (return-from socket-peer-credentials (values nil nil nil)))
+    (handler-case
+        (sb-alien:with-alien ((cred ucred)
+                              (len (sb-alien:unsigned 32)
+                                   (sb-alien:alien-size ucred :bytes)))
+          (let ((rc (%c-getsockopt-ucred fd +sol-socket+ +so-peercred+
+                                         (sb-alien:addr cred)
+                                         (sb-alien:addr len))))
+            (if (and (zerop rc)
+                     (= len (sb-alien:alien-size ucred :bytes)))
+                (let ((pid (sb-alien:slot cred 'pid))
+                      (uid (sb-alien:slot cred 'uid))
+                      (gid (sb-alien:slot cred 'gid)))
+                  ;; On Linux, an unconnected AF_UNIX socket yields pid=0, uid/gid=(uint32)-1.
+                  (if (or (= uid +ucred-invalid-id+)
+                          (= gid +ucred-invalid-id+))
+                      (values nil nil nil)
+                      (values pid uid gid)))
+                (values nil nil nil))))
+      (error ()
+        (values nil nil nil)))))
+
 (sb-alien:define-alien-routine ("send" %c-send) sb-alien:long
   (fd    sb-alien:int)
   (buf   (* sb-alien:unsigned-char))
@@ -26,6 +75,12 @@
 
 (defclass control-client-conn ()
   ((socket            :initarg :socket            :reader   conn-socket)
+   (peer-pid          :initarg :peer-pid          :reader   conn-peer-pid
+                      :initform nil)
+   (peer-uid          :initarg :peer-uid          :reader   conn-peer-uid
+                      :initform nil)
+   (peer-gid          :initarg :peer-gid          :reader   conn-peer-gid
+                      :initform nil)
    (buffer            :initarg :buffer            :accessor conn-buffer
                       :initform (make-array 256 :element-type '(unsigned-byte 8)
                                             :adjustable t :fill-pointer 0))
@@ -43,6 +98,12 @@
 (defclass control-serial-conn ()
   ((path              :initarg :path              :reader   serial-conn-path)
    (fd                :initarg :fd                :reader   serial-conn-fd)
+   (peer-pid          :initarg :peer-pid          :reader   conn-peer-pid
+                      :initform nil)
+   (peer-uid          :initarg :peer-uid          :reader   conn-peer-uid
+                      :initform 0)
+   (peer-gid          :initarg :peer-gid          :reader   conn-peer-gid
+                      :initform 0)
    (buffer            :initarg :buffer            :accessor conn-buffer
                       :initform (make-array 256 :element-type '(unsigned-byte 8)
                                             :adjustable t :fill-pointer 0))
@@ -57,6 +118,21 @@
    (closed-p          :initarg :closed-p          :accessor conn-closed-p
                       :initform nil))
   (:documentation "Non-blocking serial/virtio-serial control channel."))
+
+(defgeneric %conn-peer-credentials (conn)
+  (:documentation "Return the peer credentials plist for CONN."))
+
+(defmethod %conn-peer-credentials ((conn control-client-conn))
+  (list :pid (conn-peer-pid conn)
+        :uid (conn-peer-uid conn)
+        :gid (conn-peer-gid conn)
+        :transport :unix))
+
+(defmethod %conn-peer-credentials ((conn control-serial-conn))
+  (list :pid (conn-peer-pid conn)
+        :uid (conn-peer-uid conn)
+        :gid (conn-peer-gid conn)
+        :transport :serial))
 
 (defclass control-server ()
   ((socket-path    :initarg :socket-path    :reader   control-server-socket-path)
@@ -367,7 +443,10 @@ Returns the CONTROL-SERIAL-CONN or NIL if unavailable."
         (%configure-raw-serial-tty fd)
         (let ((conn (make-instance 'control-serial-conn
                                    :path device-path
-                                   :fd fd)))
+                                   :fd fd
+                                   :peer-pid nil
+                                   :peer-uid 0
+                                   :peer-gid 0)))
           (push conn (control-server-serial-conns server))
           (record-log :info :socket
                       (format nil "Serial control channel attached on ~A (fd=~D)" device-path fd)
@@ -384,13 +463,17 @@ Returns the CONTROL-SERIAL-CONN or NIL if unavailable."
 ;;; ---------------------------------------------------------------------------
 
 (defun start-control-server (socket-path)
-  "Bind and listen on SOCKET-PATH in non-blocking mode."
+  "Bind and listen on SOCKET-PATH in non-blocking mode.
+When running as PID 1, sets socket permissions to #o666 so unprivileged local
+clients can perform read-only inspection while SO_PEERCRED gates mutations.
+When running as non-PID-1, restricts socket permissions to #o600 (owner-only)."
   (when (probe-file socket-path)
     (ignore-errors (delete-file socket-path)))
   (ensure-directories-exist socket-path)
   (let ((sock (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
     (setf (sb-bsd-sockets:non-blocking-mode sock) t)
     (sb-bsd-sockets:socket-bind sock socket-path)
+    (sb-posix:chmod socket-path (if (= (sb-posix:getpid) 1) #o666 #o600))
     (sb-bsd-sockets:socket-listen sock 16)
     (record-log :info :socket
                 (format nil "Control socket listening on ~A" socket-path)
@@ -463,8 +546,13 @@ Returns the CONTROL-SERIAL-CONN or NIL if unavailable."
                                    "Control server client limit reached"))
                    0))
                 (ignore-errors (sb-bsd-sockets:socket-close csock)))
-              (push (make-instance 'control-client-conn :socket csock)
-                    (control-server-clients server))))))))
+              (multiple-value-bind (pid uid gid) (socket-peer-credentials csock)
+                (push (make-instance 'control-client-conn
+                                     :socket csock
+                                     :peer-pid pid
+                                     :peer-uid uid
+                                     :peer-gid gid)
+                      (control-server-clients server)))))))))
 
 (defun %process-client-buffer (conn supervisor)
   (let ((buf (conn-buffer conn)))
@@ -486,9 +574,10 @@ Returns the CONTROL-SERIAL-CONN or NIL if unavailable."
                       (handler-case
                           (let ((req (%safe-parse-sexp-line line-str)))
                             (if (listp req)
-                                (handle-control-request req
-                                                        :supervisor supervisor
-                                                        :client conn)
+                                (let ((*current-peer-credentials* (%conn-peer-credentials conn)))
+                                  (handle-control-request req
+                                                          :supervisor supervisor
+                                                          :client conn))
                                 (%err-response nil :malformed-request
                                                "Request must be a plist")))
                         (error (c)

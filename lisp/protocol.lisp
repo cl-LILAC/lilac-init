@@ -3,6 +3,32 @@
 (defparameter +protocol-version+ 0
   "Wire protocol version for /run/cl-init/control.sock and serial control channels.")
 
+(defvar *current-peer-credentials* nil
+  "Dynamic plist (:pid PID :uid UID :gid GID :transport :unix|:serial) bound around
+HANDLE-CONTROL-REQUEST when servicing a transport connection, or NIL for direct in-process calls.")
+
+(defparameter *read-only-control-ops*
+  '(:ping
+    :list-services
+    :list-faults
+    :recent-logs
+    :list-generations
+    :inspect-object
+    :subscribe-events)
+  "Control operations permitted for any local peer regardless of UID.")
+
+(defun peer-authorized-for-mutation-p (creds)
+  "Return T if CREDS is authorized to perform mutating control operations.
+NIL represents a direct in-process call (allowed). Otherwise CREDS must contain an
+integer :UID that is either 0 (root) or equal to this process's effective UID.
+Missing or non-integer :UID fails closed (returns NIL)."
+  (if (null creds)
+      t
+      (let ((uid (getf creds :uid)))
+        (and (integerp uid)
+             (or (zerop uid)
+                 (= uid (sb-posix:geteuid)))))))
+
 (defun %ok-response (id result)
   (list :id id :ok t :result result))
 
@@ -19,6 +45,19 @@ REQUEST is a plist of (:id <int> :op <keyword> :args <plist>)."
   (let ((id (getf request :id))
         (op (getf request :op))
         (args (getf request :args)))
+    (unless (or (member op *read-only-control-ops* :test #'eq)
+                (peer-authorized-for-mutation-p *current-peer-credentials*))
+      (let ((uid (getf *current-peer-credentials* :uid))
+            (pid (getf *current-peer-credentials* :pid))
+            (transport (getf *current-peer-credentials* :transport)))
+        (record-log :warn :control
+                    (format nil "Denied control op ~S for peer uid=~A pid=~A transport=~S"
+                            op uid pid transport)
+                    :data (list :op op :uid uid :pid pid :transport transport))
+        (return-from handle-control-request
+          (%err-response id :permission-denied
+                         (format nil "Operation ~S requires root or supervisor owner privileges (caller uid=~A)"
+                                 op uid)))))
     (handler-case
         (case op
           (:ping
@@ -38,7 +77,9 @@ REQUEST is a plist of (:id <int> :op <keyword> :args <plist>)."
                                   :pending-faults (if supervisor
                                                       (hash-table-count
                                                        (supervisor-pending-faults supervisor))
-                                                      0))))
+                                                      0)
+                                  :peer-uid (getf *current-peer-credentials* :uid)
+                                  :peer-pid (getf *current-peer-credentials* :pid))))
           (:list-services
            (%ok-response id (mapcar #'service->plist (list-services))))
           (:reload-manifests

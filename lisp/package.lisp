@@ -163,15 +163,22 @@
    #:emit-event
    ;; Control protocol
    #:+protocol-version+
+   #:*current-peer-credentials*
+   #:*read-only-control-ops*
+   #:peer-authorized-for-mutation-p
    #:handle-control-request
    ;; Unix domain socket + serial control server & client
    #:*default-control-socket-path*
    #:*max-control-clients*
    #:*max-control-outbound-bytes*
+   #:socket-peer-credentials
    #:control-server
    #:control-server-socket-path
    #:control-client-conn
    #:control-serial-conn
+   #:conn-peer-pid
+   #:conn-peer-uid
+   #:conn-peer-gid
    #:start-control-server
    #:stop-control-server
    #:attach-control-serial

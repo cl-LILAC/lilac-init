@@ -1752,5 +1752,181 @@
     (dolist (sig (list sb-posix:sigterm sb-posix:sigint sb-posix:sigusr1 sb-posix:sigusr2))
       (ignore-errors (sb-sys:enable-interrupt sig :default)))))
 
+;;; ===========================================================================
+;;; Part I: ADR-011 Slice 2 — SO_PEERCRED & Minimal Control Authorization
+;;; ===========================================================================
+
+(format t "~&Running ADR-011 Slice 2 SO_PEERCRED & control authorization tests...~%")
+
+;; I1. Real SO_PEERCRED capture on a live Unix domain socket + #o600 non-PID-1 mode
+(let* ((sock-path (format nil "/tmp/cl-init-peercred-test-~D.sock" (sb-posix:getpid)))
+       (srv (start-control-server sock-path))
+       (sup (make-supervisor :socket-server srv :tick-seconds 0.05 :reap-orphans-p nil))
+       (client nil)
+       (unbound-sock (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
+  (unwind-protect
+       (progn
+         ;; Non-PID-1 server restricts socket to #o600 (owner-only)
+         (let ((mode (logand #o777 (sb-posix:stat-mode (sb-posix:stat sock-path)))))
+           (check "start-control-server sets #o600 permissions in non-PID-1 mode"
+                  (= mode #o600)))
+
+         ;; Real connected Unix socket peer credentials
+         (setf client (connect-control-client sock-path))
+         (poll-control-server srv sup)
+         (let* ((sconn (first (cl-init::control-server-clients srv)))
+                (ssock (and sconn (cl-init::conn-socket sconn)))
+                (sfd (and ssock (sb-bsd-sockets:socket-file-descriptor ssock)))
+                (my-pid (sb-posix:getpid))
+                (my-uid (sb-posix:geteuid))
+                (my-gid (sb-posix:getegid)))
+           (multiple-value-bind (pid uid gid) (socket-peer-credentials ssock)
+             (check "socket-peer-credentials on accepted local-socket returns current pid/uid/gid"
+                    (and (eql pid my-pid)
+                         (eql uid my-uid)
+                         (eql gid my-gid))))
+           (multiple-value-bind (pid uid gid) (socket-peer-credentials sfd)
+             (check "socket-peer-credentials on raw integer fd returns current pid/uid/gid"
+                    (and (eql pid my-pid)
+                         (eql uid my-uid)
+                         (eql gid my-gid))))
+           (check "accepted control-client-conn stores peer-pid, peer-uid, peer-gid"
+                  (and sconn
+                       (eql (conn-peer-pid sconn) my-pid)
+                       (eql (conn-peer-uid sconn) my-uid)
+                       (eql (conn-peer-gid sconn) my-gid)))
+
+           ;; Real :ping over Unix socket binds *current-peer-credentials*
+           (write-control-message client '(:id 950 :op :ping :args nil))
+           (poll-control-server srv sup)
+           (let* ((resp (read-control-message client :timeout-seconds 2.0))
+                  (res (getf resp :result)))
+             (check "Unix socket :ping reports captured :peer-uid and :peer-pid"
+                    (and (getf resp :ok)
+                         (eql (getf res :peer-uid) my-uid)
+                         (eql (getf res :peer-pid) my-pid)))))
+
+         ;; Failure cases return (VALUES NIL NIL NIL)
+         (multiple-value-bind (p1 u1 g1) (socket-peer-credentials -1)
+           (multiple-value-bind (p2 u2 g2) (socket-peer-credentials nil)
+             (multiple-value-bind (p3 u3 g3) (socket-peer-credentials unbound-sock)
+               (check "socket-peer-credentials returns (values nil nil nil) on invalid/unconnected fds"
+                      (and (null p1) (null u1) (null g1)
+                           (null p2) (null u2) (null g2)
+                           (null p3) (null u3) (null g3))))))
+         (multiple-value-bind (rfd wfd) (sb-posix:pipe)
+           (unwind-protect
+                (multiple-value-bind (pid uid gid) (socket-peer-credentials rfd)
+                  (check "socket-peer-credentials returns (values nil nil nil) on non-socket fd"
+                         (and (null pid) (null uid) (null gid))))
+             (ignore-errors (sb-posix:close rfd))
+             (ignore-errors (sb-posix:close wfd)))))
+    (ignore-errors (sb-bsd-sockets:socket-close unbound-sock))
+    (when client (close-control-client client))
+    (stop-control-server srv)))
+
+;; I2. Serial control connection defaults to root-equivalent peer credentials (uid=0, transport :serial)
+(let ((sconn (make-instance 'control-serial-conn :path "/dev/null" :fd -1)))
+  (let ((creds (cl-init::%conn-peer-credentials sconn)))
+    (check "control-serial-conn peer credentials have :uid 0 and :transport :serial"
+           (and (eql (conn-peer-uid sconn) 0)
+                (eql (getf creds :uid) 0)
+                (eq (getf creds :transport) :serial)
+                (peer-authorized-for-mutation-p creds)))))
+
+;; I3. Authorization gate via *current-peer-credentials*
+(clear-services)
+(setf *log-ring* (make-log-ring :capacity 256))
+(define-service :auth-demo :command '("/bin/true") :description "Auth test service")
+
+(let ((sup (make-supervisor :tick-seconds 0.05 :reap-orphans-p nil))
+      (unpriv '(:pid 9999 :uid 65534 :gid 65534 :transport :unix))
+      (missing-uid '(:pid nil :uid nil :gid nil :transport :unix))
+      (root-unix '(:pid 1 :uid 0 :gid 0 :transport :unix))
+      (root-serial '(:pid nil :uid 0 :gid 0 :transport :serial))
+      (owner-unix (list :pid (sb-posix:getpid)
+                        :uid (sb-posix:geteuid)
+                        :gid (sb-posix:getegid)
+                        :transport :unix)))
+  ;; Read-only ops allowed for unprivileged peer
+  (let ((*current-peer-credentials* unpriv))
+    (let ((ro-requests
+            '((:id 1 :op :ping :args nil)
+              (:id 2 :op :list-services :args nil)
+              (:id 3 :op :list-faults :args nil)
+              (:id 4 :op :recent-logs :args (:limit 5))
+              (:id 5 :op :list-generations :args nil)
+              (:id 6 :op :inspect-object :args (:kind :service :name :auth-demo))
+              (:id 7 :op :subscribe-events :args (:topics (:service))))))
+      (check "unprivileged peer (uid=65534) is allowed for all read-only control ops"
+             (every (lambda (req)
+                      (getf (handle-control-request req :supervisor sup) :ok))
+                    ro-requests))))
+
+  ;; All mutating ops denied for unprivileged peer with :permission-denied + :warn log
+  (let ((*current-peer-credentials* unpriv)
+        (mut-requests
+          '((:id 10 :op :start-service :args (:name :auth-demo))
+            (:id 11 :op :stop-service :args (:name :auth-demo))
+            (:id 12 :op :restart-service :args (:name :auth-demo))
+            (:id 13 :op :reload-manifests :args nil)
+            (:id 14 :op :invoke-restart :args (:fault-id 1 :restart :disable-service))
+            (:id 15 :op :activate-generation :args (:slot :demo :id "gen-1"))
+            (:id 16 :op :rollback-generation :args (:slot :demo))
+            (:id 17 :op :confirm-generation-healthy :args (:slot :demo))
+            (:id 18 :op :system-power :args (:action :poweroff))
+            (:id 19 :op :notify-ready :args (:name :auth-demo)))))
+    (let ((responses (mapcar (lambda (req)
+                               (handle-control-request req :supervisor sup))
+                             mut-requests)))
+      (check "unprivileged peer (uid=65534) is denied with :permission-denied for all mutating ops"
+             (every (lambda (resp)
+                      (let ((err (getf resp :error)))
+                        (and (not (getf resp :ok))
+                             (eq (getf err :type) :permission-denied)
+                             (null (getf err :restarts))
+                             (stringp (getf err :message))
+                             (search "uid=65534" (getf err :message)))))
+                    responses))
+      (let ((start-msg (getf (getf (first responses) :error) :message)))
+        (check "permission-denied message names denied operation and caller uid"
+               (and (search ":START-SERVICE" start-msg)
+                    (search "caller uid=65534" start-msg))))
+      (check "denied mutations do not mutate supervisor shutdown-action"
+             (null (supervisor-shutdown-action sup)))
+      (let ((ctrl-logs (recent-logs :limit 50 :subsystem :control)))
+        (check "denied mutations emit :warn log entries in :control subsystem"
+               (and (>= (length ctrl-logs) (length mut-requests))
+                    (every (lambda (r) (eq (log-record-level r) :warn)) ctrl-logs))))))
+
+  ;; Missing peer-uid on :unix transport fails CLOSED
+  (let ((*current-peer-credentials* missing-uid))
+    (let* ((resp (handle-control-request '(:id 20 :op :start-service :args (:name :auth-demo))
+                                         :supervisor sup))
+           (err (getf resp :error)))
+      (check "missing peer-uid on :unix transport fails closed with :permission-denied"
+             (and (not (getf resp :ok))
+                  (eq (getf err :type) :permission-denied)))))
+  (let ((*current-peer-credentials* '(:transport :unix)))
+    (let* ((resp (handle-control-request '(:id 21 :op :system-power :args (:action :stop))
+                                         :supervisor sup))
+           (err (getf resp :error)))
+      (check "omitted :uid key on :unix transport fails closed with :permission-denied"
+             (and (not (getf resp :ok))
+                  (eq (getf err :type) :permission-denied)))))
+
+  ;; Root (:unix), serial (:serial), supervisor owner (:unix), and in-process (NIL) are ALLOWED
+  (dolist (case-spec (list (cons "root :unix peer" root-unix)
+                           (cons "serial peer (uid=0)" root-serial)
+                           (cons "supervisor owner :unix peer" owner-unix)
+                           (cons "in-process NIL credentials" nil)))
+    (setf (supervisor-shutdown-action sup) nil)
+    (let ((*current-peer-credentials* (cdr case-spec)))
+      (let ((resp (handle-control-request '(:id 30 :op :system-power :args (:action :stop))
+                                          :supervisor sup)))
+        (check (format nil "~A is allowed for mutating control ops" (car case-spec))
+               (and (getf resp :ok)
+                    (eq (supervisor-shutdown-action sup) :stop)))))))
+
 (format t "~&Results: ~D passed, ~D failed.~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))
