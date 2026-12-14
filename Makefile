@@ -33,7 +33,14 @@ test: build-spawn build-switch-root
 
 # Low-RAM friendly standalone executable core (compressed via zstd when supported).
 # Auto-detects PID 1 at runtime; also supports --serve and --ctl when run unprivileged.
+# Pre-compile FASLs with default heap so cold-cache builds never exhaust the 64 MiB runtime heap.
 build-image: | $(BUILD_DIR)
+	$(SBCL) --noinform --non-interactive \
+		--eval '(require :asdf)' \
+		--eval '(require :sb-posix)' \
+		--eval '(require :sb-bsd-sockets)' \
+		--eval '(asdf:load-asd (merge-pathnames "cl-init.asd" (truename ".")))' \
+		--eval '(asdf:compile-system "cl-init")'
 	$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) --noinform --non-interactive \
 		--eval '(require :asdf)' \
 		--eval '(require :sb-posix)' \
