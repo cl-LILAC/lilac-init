@@ -55,6 +55,8 @@
    (generation-grace-seconds :initarg :generation-grace-seconds :accessor service-generation-grace-seconds :initform nil)
    (active-generation        :initarg :active-generation        :accessor service-active-generation        :initform nil)
    (trial-promote-deadline   :initarg :trial-promote-deadline   :accessor %service-trial-promote-deadline  :initform nil)
+   (stop-deadline            :initarg :stop-deadline            :accessor %service-stop-deadline           :initform nil)
+   (pending-action           :initarg :pending-action           :accessor %service-pending-action          :initform nil)
    ;; Live runtime state
    (state              :initarg :state              :accessor service-state              :initform :stopped)
    (pid                :initarg :pid                :accessor service-pid                :initform nil)

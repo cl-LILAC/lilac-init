@@ -12,12 +12,29 @@
 (defparameter *default-control-socket-path* "/run/cl-init/control.sock")
 (defparameter *max-control-line-bytes* 65536)
 (defparameter *max-control-clients* 64)
+(defparameter *max-control-outbound-bytes* (* 256 1024)
+  "Maximum queued outbound bytes per non-blocking control connection before dropping.")
+
+(defconstant +msg-dontwait+ #x40)
+(defconstant +msg-nosignal+ #x4000)
+
+(sb-alien:define-alien-routine ("send" %c-send) sb-alien:long
+  (fd    sb-alien:int)
+  (buf   (* sb-alien:unsigned-char))
+  (len   sb-alien:unsigned-long)
+  (flags sb-alien:int))
 
 (defclass control-client-conn ()
   ((socket            :initarg :socket            :reader   conn-socket)
    (buffer            :initarg :buffer            :accessor conn-buffer
                       :initform (make-array 256 :element-type '(unsigned-byte 8)
                                             :adjustable t :fill-pointer 0))
+   (out-queue-head    :initarg :out-queue-head    :accessor conn-out-queue-head
+                      :initform nil)
+   (out-queue-tail    :initarg :out-queue-tail    :accessor conn-out-queue-tail
+                      :initform nil)
+   (out-queued-bytes  :initarg :out-queued-bytes  :accessor conn-out-queued-bytes
+                      :initform 0)
    (subscribed-topics :initarg :subscribed-topics :accessor conn-subscribed-topics
                       :initform nil)
    (closed-p          :initarg :closed-p          :accessor conn-closed-p
@@ -29,6 +46,12 @@
    (buffer            :initarg :buffer            :accessor conn-buffer
                       :initform (make-array 256 :element-type '(unsigned-byte 8)
                                             :adjustable t :fill-pointer 0))
+   (out-queue-head    :initarg :out-queue-head    :accessor conn-out-queue-head
+                      :initform nil)
+   (out-queue-tail    :initarg :out-queue-tail    :accessor conn-out-queue-tail
+                      :initform nil)
+   (out-queued-bytes  :initarg :out-queued-bytes  :accessor conn-out-queued-bytes
+                      :initform 0)
    (subscribed-topics :initarg :subscribed-topics :accessor conn-subscribed-topics
                       :initform nil)
    (closed-p          :initarg :closed-p          :accessor conn-closed-p
@@ -57,67 +80,259 @@
         (*package* (find-package :cl-init)))
     (read-from-string line-string)))
 
+(defun %ensure-simple-octets (octets)
+  (if (typep octets '(simple-array (unsigned-byte 8) (*)))
+      octets
+      (coerce octets '(simple-array (unsigned-byte 8) (*)))))
+
+(defun %append-octets (buf chunk len)
+  "Append LEN bytes from CHUNK into adjustable fill-pointer vector BUF."
+  (when (> len 0)
+    (let* ((old-len (fill-pointer buf))
+           (new-len (+ old-len len)))
+      (when (> new-len (array-total-size buf))
+        (adjust-array buf (max new-len (* 2 (array-total-size buf)))))
+      (setf (fill-pointer buf) new-len)
+      (replace buf chunk :start1 old-len :end1 new-len :start2 0 :end2 len)))
+  buf)
+
+(defun %conn-has-pending-output-p (conn)
+  (not (null (conn-out-queue-head conn))))
+
+(defun %conn-clear-outbound-queue (conn)
+  (setf (conn-out-queue-head conn) nil
+        (conn-out-queue-tail conn) nil
+        (conn-out-queued-bytes conn) 0))
+
+(defun %conn-enqueue-octets (conn octets &optional (start 0))
+  "Append (OCTETS . START) to CONN's bounded outbound queue.
+Returns T if queued, or NIL if queueing would exceed *MAX-CONTROL-OUTBOUND-BYTES*."
+  (let ((remaining (- (length octets) start)))
+    (cond
+      ((<= remaining 0) t)
+      ((> (+ (conn-out-queued-bytes conn) remaining) *max-control-outbound-bytes*)
+       nil)
+      (t
+       (let ((node (list (cons octets start))))
+         (if (conn-out-queue-tail conn)
+             (setf (cdr (conn-out-queue-tail conn)) node
+                   (conn-out-queue-tail conn) node)
+             (setf (conn-out-queue-head conn) node
+                   (conn-out-queue-tail conn) node))
+         (incf (conn-out-queued-bytes conn) remaining)
+         t)))))
+
+(defun %close-client-conn (conn)
+  (setf (conn-closed-p conn) t)
+  (%conn-clear-outbound-queue conn)
+  (ignore-errors (sb-bsd-sockets:socket-close (conn-socket conn))))
+
+(defun %close-serial-conn (conn)
+  (setf (conn-closed-p conn) t)
+  (%conn-clear-outbound-queue conn)
+  (ignore-errors (sb-posix:close (serial-conn-fd conn))))
+
+(defun %try-write-socket-octets (fd octets start)
+  "Attempt one non-blocking MSG_NOSIGNAL|MSG_DONTWAIT send(2) of OCTETS from START.
+Returns (VALUES status bytes-written errno) where STATUS is :OK, :WOULD-BLOCK, or :ERROR."
+  (let ((len (- (length octets) start)))
+    (when (<= len 0)
+      (return-from %try-write-socket-octets (values :ok 0 0)))
+    (sb-sys:with-pinned-objects (octets)
+      (let ((ptr (sb-alien:sap-alien (sb-sys:sap+ (sb-sys:vector-sap octets) start)
+                                     (* sb-alien:unsigned-char))))
+        (dotimes (_ 4 (values :would-block 0 sb-posix:eintr))
+          (declare (ignore _))
+          (let ((n (%c-send fd ptr len (logior +msg-nosignal+ +msg-dontwait+))))
+            (cond
+              ((> n 0)
+               (return (values :ok n 0)))
+              ((zerop n)
+               (return (values :error 0 0)))
+              (t
+               (let ((err (%errno)))
+                 (cond
+                   ((eql err sb-posix:eintr) nil)
+                   ((or (eql err sb-posix:eagain)
+                        (eql err sb-posix:ewouldblock))
+                    (return (values :would-block 0 err)))
+                   (t
+                    (return (values :error 0 err)))))))))))))
+
+(defun %try-write-fd-octets (fd octets start)
+  "Attempt one non-blocking write(2) of OCTETS from START onto raw FD.
+Returns (VALUES status bytes-written errno) where STATUS is :OK, :WOULD-BLOCK, or :ERROR."
+  (let ((len (- (length octets) start)))
+    (when (<= len 0)
+      (return-from %try-write-fd-octets (values :ok 0 0)))
+    (sb-sys:with-pinned-objects (octets)
+      (let ((ptr (sb-alien:sap-alien (sb-sys:sap+ (sb-sys:vector-sap octets) start)
+                                     (* sb-alien:unsigned-char))))
+        (dotimes (_ 4 (values :would-block 0 sb-posix:eintr))
+          (declare (ignore _))
+          (let ((n (%c-raw-write fd ptr len)))
+            (cond
+              ((> n 0)
+               (return (values :ok n 0)))
+              ((zerop n)
+               (return (values :error 0 0)))
+              (t
+               (let ((err (%errno)))
+                 (cond
+                   ((eql err sb-posix:eintr) nil)
+                   ((or (eql err sb-posix:eagain)
+                        (eql err sb-posix:ewouldblock))
+                    (return (values :would-block 0 err)))
+                   (t
+                    (return (values :error 0 err)))))))))))))
+
 (defun %send-octets-all (sock octets)
-  (let ((total (length octets))
-        (sent 0))
-    (loop while (< sent total) do
-      (let* ((remaining (- total sent))
-             (slice (if (zerop sent) octets (subseq octets sent)))
-             (n (sb-bsd-sockets:socket-send sock slice remaining :nosignal t)))
-        (unless (and n (> n 0))
-          (error "Short/failed socket write"))
-        (incf sent n)))))
-
-(defun %send-octets-fd (fd octets)
-  "Write OCTETS to raw non-blocking FD with bounded EAGAIN retries so PID 1 never hangs."
-  (let* ((simple (if (typep octets '(simple-array (unsigned-byte 8) (*)))
-                     octets
-                     (coerce octets '(simple-array (unsigned-byte 8) (*)))))
+  "Client-side helper: write all OCTETS to SOCK, waiting via poll(2) on EAGAIN."
+  (let* ((simple (%ensure-simple-octets octets))
+         (fd (sb-bsd-sockets:socket-file-descriptor sock))
          (total (length simple))
-         (sent 0)
-         (retries 0))
-    (sb-sys:with-pinned-objects (simple)
-      (let ((base-sap (sb-sys:vector-sap simple)))
-        (loop while (< sent total) do
-          (handler-case
-              (let ((n (sb-posix:write fd (sb-sys:sap+ base-sap sent) (- total sent))))
-                (unless (and n (> n 0))
-                  (error "Short write on serial fd ~D" fd))
-                (incf sent n)
-                (setf retries 0))
-            (sb-posix:syscall-error (e)
-              (let ((errno (sb-posix:syscall-errno e)))
-                (if (and (or (eql errno sb-posix:eagain)
-                             (eql errno sb-posix:ewouldblock)
-                             (eql errno sb-posix:eintr))
-                         (< retries 20))
-                    (progn
-                      (incf retries)
-                      (sleep 0.002))
-                    (error e))))))))))
+         (sent 0))
+    (loop while (< sent total) do
+      (multiple-value-bind (status n err)
+          (%try-write-socket-octets fd simple sent)
+        (ecase status
+          (:ok
+           (incf sent n))
+          (:would-block
+           (poll-fds nil 50 :write-fds (list fd)))
+          (:error
+           (error "Failed socket write on fd ~D (errno=~D)" fd err)))))))
 
-(defgeneric %send-sexp-to-conn (conn form))
+(defgeneric %flush-conn-outbound (conn)
+  (:documentation "Flush queued outbound octets on CONN without blocking."))
 
-(defmethod %send-sexp-to-conn ((conn control-client-conn) form)
+(defmethod %flush-conn-outbound ((conn control-client-conn))
+  (unless (or (conn-closed-p conn) (null (conn-out-queue-head conn)))
+    (let ((fd (ignore-errors (sb-bsd-sockets:socket-file-descriptor (conn-socket conn)))))
+      (unless (and (integerp fd) (>= fd 0))
+        (%close-client-conn conn)
+        (return-from %flush-conn-outbound nil))
+      (loop while (and (not (conn-closed-p conn))
+                       (conn-out-queue-head conn))
+            do (let* ((head (conn-out-queue-head conn))
+                      (entry (car head))
+                      (octets (car entry))
+                      (offset (cdr entry))
+                      (total (length octets)))
+                 (multiple-value-bind (status n _err)
+                     (%try-write-socket-octets fd octets offset)
+                   (declare (ignore _err))
+                   (ecase status
+                     (:ok
+                      (decf (conn-out-queued-bytes conn) n)
+                      (incf offset n)
+                      (if (>= offset total)
+                          (let ((next (cdr head)))
+                            (setf (conn-out-queue-head conn) next)
+                            (unless next
+                              (setf (conn-out-queue-tail conn) nil)))
+                          (setf (cdr entry) offset)))
+                     (:would-block
+                      (return nil))
+                     (:error
+                      (%close-client-conn conn)
+                      (return nil)))))))))
+
+(defmethod %flush-conn-outbound ((conn control-serial-conn))
+  (unless (or (conn-closed-p conn) (null (conn-out-queue-head conn)))
+    (let ((fd (serial-conn-fd conn)))
+      (loop while (and (not (conn-closed-p conn))
+                       (conn-out-queue-head conn))
+            do (let* ((head (conn-out-queue-head conn))
+                      (entry (car head))
+                      (octets (car entry))
+                      (offset (cdr entry))
+                      (total (length octets)))
+                 (multiple-value-bind (status n err)
+                     (%try-write-fd-octets fd octets offset)
+                   (ecase status
+                     (:ok
+                      (decf (conn-out-queued-bytes conn) n)
+                      (incf offset n)
+                      (if (>= offset total)
+                          (let ((next (cdr head)))
+                            (setf (conn-out-queue-head conn) next)
+                            (unless next
+                              (setf (conn-out-queue-tail conn) nil)))
+                          (setf (cdr entry) offset)))
+                     (:would-block
+                      (return nil))
+                     (:error
+                      (if (member err (list sb-posix:ebadf sb-posix:enodev sb-posix:eio))
+                          (%close-serial-conn conn)
+                          ;; Transient disconnect on virtio-serial/serial: drop stale queue, keep fd
+                          (%conn-clear-outbound-queue conn))
+                      (return nil)))))))))
+
+(defgeneric %send-octets-to-conn (conn octets)
+  (:documentation "Send pre-serialized OCTETS to CONN without ever blocking or sleeping."))
+
+(defmethod %send-octets-to-conn ((conn control-client-conn) octets)
   (unless (conn-closed-p conn)
-    (handler-case
-        (%send-octets-all (conn-socket conn) (%serialize-sexp-line form))
-      (error ()
-        (setf (conn-closed-p conn) t)
-        (ignore-errors (sb-bsd-sockets:socket-close (conn-socket conn)))))))
+    (let* ((simple (%ensure-simple-octets octets))
+           (total (length simple)))
+      (when (%conn-has-pending-output-p conn)
+        (%flush-conn-outbound conn))
+      (when (conn-closed-p conn)
+        (return-from %send-octets-to-conn nil))
+      (if (%conn-has-pending-output-p conn)
+          (unless (%conn-enqueue-octets conn simple 0)
+            (%close-client-conn conn))
+          (let ((fd (ignore-errors (sb-bsd-sockets:socket-file-descriptor (conn-socket conn))))
+                (offset 0))
+            (unless (and (integerp fd) (>= fd 0))
+              (%close-client-conn conn)
+              (return-from %send-octets-to-conn nil))
+            (loop while (< offset total) do
+              (multiple-value-bind (status n _err)
+                  (%try-write-socket-octets fd simple offset)
+                (declare (ignore _err))
+                (ecase status
+                  (:ok
+                   (incf offset n))
+                  (:would-block
+                   (unless (%conn-enqueue-octets conn simple offset)
+                     (%close-client-conn conn))
+                   (return))
+                  (:error
+                   (%close-client-conn conn)
+                   (return))))))))))
 
-(defmethod %send-sexp-to-conn ((conn control-serial-conn) form)
+(defmethod %send-octets-to-conn ((conn control-serial-conn) octets)
   (unless (conn-closed-p conn)
-    (handler-case
-        (%send-octets-fd (serial-conn-fd conn) (%serialize-sexp-line form))
-      (sb-posix:syscall-error (e)
-        (let ((errno (sb-posix:syscall-errno e)))
-          ;; Only drop serial device on fatal descriptor/device errors; transient EAGAIN/EPIPE
-          ;; simply drops this frame without wedging PID 1 or tearing down the serial port.
-          (when (member errno (list sb-posix:ebadf sb-posix:enodev sb-posix:eio))
-            (setf (conn-closed-p conn) t)
-            (ignore-errors (sb-posix:close (serial-conn-fd conn))))))
-      (error () nil))))
+    (let* ((simple (%ensure-simple-octets octets))
+           (total (length simple)))
+      (when (%conn-has-pending-output-p conn)
+        (%flush-conn-outbound conn))
+      (when (conn-closed-p conn)
+        (return-from %send-octets-to-conn nil))
+      (if (%conn-has-pending-output-p conn)
+          ;; Bounded queue on serial port: if full (no reader), drop frame without tearing down port
+          (%conn-enqueue-octets conn simple 0)
+          (let ((fd (serial-conn-fd conn))
+                (offset 0))
+            (loop while (< offset total) do
+              (multiple-value-bind (status n err)
+                  (%try-write-fd-octets fd simple offset)
+                (ecase status
+                  (:ok
+                   (incf offset n))
+                  (:would-block
+                   (%conn-enqueue-octets conn simple offset)
+                   (return))
+                  (:error
+                   (when (member err (list sb-posix:ebadf sb-posix:enodev sb-posix:eio))
+                     (%close-serial-conn conn))
+                   (return))))))))))
+
+(defun %send-sexp-to-conn (conn form)
+  (unless (conn-closed-p conn)
+    (%send-octets-to-conn conn (%serialize-sexp-line form))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Raw Termios Helper (for /dev/ttyS1, /dev/ttyUSB0, PTYs; ignored on non-TTYs)
@@ -187,12 +402,10 @@ Returns the CONTROL-SERIAL-CONN or NIL if unavailable."
 (defun stop-control-server (server)
   (when server
     (dolist (c (control-server-clients server))
-      (setf (conn-closed-p c) t)
-      (ignore-errors (sb-bsd-sockets:socket-close (conn-socket c))))
+      (%close-client-conn c))
     (setf (control-server-clients server) nil)
     (dolist (sc (control-server-serial-conns server))
-      (setf (conn-closed-p sc) t)
-      (ignore-errors (sb-posix:close (serial-conn-fd sc))))
+      (%close-serial-conn sc))
     (setf (control-server-serial-conns server) nil)
     (when (control-server-listen-socket server)
       (ignore-errors (sb-bsd-sockets:socket-close (control-server-listen-socket server)))
@@ -218,6 +431,20 @@ Returns the CONTROL-SERIAL-CONN or NIL if unavailable."
         (push (serial-conn-fd sc) fds)))
     fds))
 
+(defmethod control-server-write-poll-fds ((server control-server))
+  (let ((fds '()))
+    (dolist (c (control-server-clients server))
+      (when (and (not (conn-closed-p c))
+                 (%conn-has-pending-output-p c))
+        (let ((fd (ignore-errors (sb-bsd-sockets:socket-file-descriptor (conn-socket c)))))
+          (when (and (integerp fd) (>= fd 0))
+            (push fd fds)))))
+    (dolist (sc (control-server-serial-conns server))
+      (when (and (not (conn-closed-p sc))
+                 (%conn-has-pending-output-p sc))
+        (push (serial-conn-fd sc) fds)))
+    fds))
+
 (defun %accept-pending-clients (server)
   (let ((lsock (control-server-listen-socket server)))
     (when lsock
@@ -229,10 +456,12 @@ Returns the CONTROL-SERIAL-CONN or NIL if unavailable."
           (if (>= (length (control-server-clients server)) *max-control-clients*)
               (progn
                 (ignore-errors
-                  (%send-octets-all csock
-                                    (%serialize-sexp-line
-                                     (%err-response nil :too-many-clients
-                                                    "Control server client limit reached"))))
+                  (%try-write-socket-octets
+                   (sb-bsd-sockets:socket-file-descriptor csock)
+                   (%serialize-sexp-line
+                    (%err-response nil :too-many-clients
+                                   "Control server client limit reached"))
+                   0))
                 (ignore-errors (sb-bsd-sockets:socket-close csock)))
               (push (make-instance 'control-client-conn :socket csock)
                     (control-server-clients server))))))))
@@ -280,23 +509,19 @@ Returns the CONTROL-SERIAL-CONN or NIL if unavailable."
                (return))
               ;; EOF
               ((zerop len)
-               (setf (conn-closed-p conn) t)
-               (ignore-errors (sb-bsd-sockets:socket-close (conn-socket conn)))
+               (%close-client-conn conn)
                (return))
               (t
                (when (> (+ (fill-pointer buf) len) *max-control-line-bytes*)
                  (%send-sexp-to-conn conn
                                      (%err-response nil :line-too-long
                                                     "Control request exceeded size limit"))
-                 (setf (conn-closed-p conn) t)
-                 (ignore-errors (sb-bsd-sockets:socket-close (conn-socket conn)))
+                 (%close-client-conn conn)
                  (return))
-               (dotimes (i len)
-                 (vector-push-extend (aref scratch i) buf))
+               (%append-octets buf scratch len)
                (%process-client-buffer conn supervisor))))
         (error ()
-          (setf (conn-closed-p conn) t)
-          (ignore-errors (sb-bsd-sockets:socket-close (conn-socket conn)))
+          (%close-client-conn conn)
           (return))))))
 
 (defun %poll-serial-conn (server conn supervisor)
@@ -320,8 +545,7 @@ Returns the CONTROL-SERIAL-CONN or NIL if unavailable."
                                          (%err-response nil :line-too-long
                                                         "Control request exceeded size limit"))
                      (return))
-                   (dotimes (i len)
-                     (vector-push-extend (aref scratch i) buf))
+                   (%append-octets buf scratch len)
                    (%process-client-buffer conn supervisor))))
             (sb-posix:syscall-error (e)
               (let ((errno (sb-posix:syscall-errno e)))
@@ -331,8 +555,7 @@ Returns the CONTROL-SERIAL-CONN or NIL if unavailable."
                        (eql errno sb-posix:eintr))
                    (return))
                   (t
-                   (setf (conn-closed-p conn) t)
-                   (ignore-errors (sb-posix:close fd))
+                   (%close-serial-conn conn)
                    (return)))))
             (error ()
               (return))))))))
@@ -341,29 +564,61 @@ Returns the CONTROL-SERIAL-CONN or NIL if unavailable."
   (%accept-pending-clients server)
   (dolist (conn (control-server-clients server))
     (unless (conn-closed-p conn)
+      (%flush-conn-outbound conn))
+    (unless (conn-closed-p conn)
       (%poll-client-conn server conn supervisor)))
   (setf (control-server-clients server)
         (remove-if #'conn-closed-p (control-server-clients server)))
   (dolist (sc (control-server-serial-conns server))
+    (unless (conn-closed-p sc)
+      (%flush-conn-outbound sc))
     (unless (conn-closed-p sc)
       (%poll-serial-conn server sc supervisor)))
   (setf (control-server-serial-conns server)
         (remove-if #'conn-closed-p (control-server-serial-conns server))))
 
 (defmethod broadcast-control-event ((server control-server) event-plist)
-  (let ((topic (getf event-plist :topic)))
-    (dolist (conn (control-server-clients server))
-      (when (and (not (conn-closed-p conn))
-                 (member topic (conn-subscribed-topics conn)))
-        (%send-sexp-to-conn conn event-plist)))
-    (dolist (sc (control-server-serial-conns server))
-      (when (and (not (conn-closed-p sc))
-                 (member topic (conn-subscribed-topics sc)))
-        (%send-sexp-to-conn sc event-plist)))))
+  (let ((topic (getf event-plist :topic))
+        (octets nil))
+    (flet ((encoded ()
+             (or octets
+                 (setf octets (%serialize-sexp-line event-plist)))))
+      (dolist (conn (control-server-clients server))
+        (when (and (not (conn-closed-p conn))
+                   (member topic (conn-subscribed-topics conn)))
+          (%send-octets-to-conn conn (encoded))))
+      (dolist (sc (control-server-serial-conns server))
+        (when (and (not (conn-closed-p sc))
+                   (member topic (conn-subscribed-topics sc)))
+          (%send-octets-to-conn sc (encoded)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Blocking Client Helpers (for CLI tools, tests, QEMU host harness, and cl-lblm)
 ;;; ---------------------------------------------------------------------------
+
+(defvar *client-read-buffers*
+  (make-hash-table :test #'eq :weakness :key :synchronized t)
+  "Per-socket unread byte buffers preserving trailing bytes across chunked READ-CONTROL-MESSAGE calls.")
+
+(defun %client-read-buffer (sock)
+  (or (gethash sock *client-read-buffers*)
+      (setf (gethash sock *client-read-buffers*)
+            (make-array 4096 :element-type '(unsigned-byte 8)
+                        :adjustable t :fill-pointer 0))))
+
+(defun %extract-buffered-sexp-line (buf)
+  "If BUF contains a newline byte (10), consume and return (VALUES sexp T); else (VALUES NIL NIL)."
+  (let ((nl-pos (position 10 buf)))
+    (if nl-pos
+        (let* ((line-octets (subseq buf 0 nl-pos))
+               (rest-len (- (fill-pointer buf) (1+ nl-pos))))
+          (when (> rest-len 0)
+            (replace buf buf :start1 0 :start2 (1+ nl-pos) :end2 (fill-pointer buf)))
+          (setf (fill-pointer buf) rest-len)
+          (values (%safe-parse-sexp-line
+                   (sb-ext:octets-to-string line-octets :external-format :utf-8))
+                  t))
+        (values nil nil))))
 
 (defun connect-control-client (socket-path)
   "Connect to a cl-init Unix domain socket (or QEMU serial chardev socket)."
@@ -373,35 +628,39 @@ Returns the CONTROL-SERIAL-CONN or NIL if unavailable."
 
 (defun close-control-client (sock)
   (when sock
+    (remhash sock *client-read-buffers*)
     (ignore-errors (sb-bsd-sockets:socket-close sock))))
 
 (defun write-control-message (sock form)
   (%send-octets-all sock (%serialize-sexp-line form)))
 
 (defun read-control-message (sock &key (timeout-seconds 5.0))
-  "Read one newline-delimited s-expression from SOCK (with optional timeout)."
-  (let ((buf (make-array 256 :element-type '(unsigned-byte 8)
-                         :adjustable t :fill-pointer 0))
-        (byte-buf (make-array 1 :element-type '(unsigned-byte 8)))
+  "Read one newline-delimited s-expression from SOCK using 4 KiB chunked reads and poll(2)."
+  (let ((buf (%client-read-buffer sock))
+        (chunk (make-array 4096 :element-type '(unsigned-byte 8)))
         (deadline (when timeout-seconds (+ (%monotonic-seconds) timeout-seconds))))
     (setf (sb-bsd-sockets:non-blocking-mode sock) t)
     (loop
+      (multiple-value-bind (form found-p) (%extract-buffered-sexp-line buf)
+        (when found-p
+          (return form)))
       (multiple-value-bind (_data len)
-          (sb-bsd-sockets:socket-receive sock byte-buf 1)
+          (sb-bsd-sockets:socket-receive sock chunk (length chunk))
         (declare (ignore _data))
         (cond
           ((null len)
-           (when (and deadline (>= (%monotonic-seconds) deadline))
-             (error "Timed out waiting for control response"))
-           (sleep 0.005))
+           (let ((now (%monotonic-seconds)))
+             (when (and deadline (>= now deadline))
+               (error "Timed out waiting for control response"))
+             (let* ((fd (sb-bsd-sockets:socket-file-descriptor sock))
+                    (wait-ms (if deadline
+                                 (max 1 (min 100 (ceiling (* 1000.0d0 (- deadline now)))))
+                                 100)))
+               (poll-fds (list fd) wait-ms))))
           ((zerop len)
            (error "Control socket closed before newline"))
           (t
-           (let ((b (aref byte-buf 0)))
-             (if (= b 10)
-                 (let ((str (sb-ext:octets-to-string buf :external-format :utf-8)))
-                   (return (%safe-parse-sexp-line str)))
-                 (vector-push-extend b buf)))))))))
+           (%append-octets buf chunk len)))))))
 
 (defun control-call (socket-path request-plist &key (timeout-seconds 5.0))
   "Connect, send one REQUEST-PLIST, read the response, and close."

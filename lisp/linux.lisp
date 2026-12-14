@@ -38,9 +38,11 @@
 
 ;;; poll(2) constants (<poll.h>)
 (defconstant +pollin+   1)
+(defconstant +pollout+  4)
 (defconstant +pollerr+  8)
 (defconstant +pollhup+  16)
 (defconstant +pollnval+ 32)
+(defconstant +fd-cloexec+ 1)
 
 ;;; Loopback ioctl constants (<linux/sockios.h>, <net/if.h>)
 (defconstant +siocgifflags+ #x8913)
@@ -93,6 +95,16 @@
 (sb-alien:define-alien-routine ("mkfifo" %c-mkfifo) sb-alien:int
   (path sb-alien:c-string)
   (mode sb-alien:unsigned-int))
+
+(sb-alien:define-alien-routine ("write" %c-raw-write) sb-alien:long
+  (fd    sb-alien:int)
+  (buf   (* sb-alien:unsigned-char))
+  (count sb-alien:unsigned-long))
+
+(sb-alien:define-alien-routine ("read" %c-raw-read) sb-alien:long
+  (fd    sb-alien:int)
+  (buf   (* sb-alien:unsigned-char))
+  (count sb-alien:unsigned-long))
 
 (defun make-named-fifo (path &optional (mode #o600))
   "Create a POSIX named FIFO at PATH with permissions MODE. Returns PATH on success."
@@ -393,39 +405,52 @@ mount(2) bitmask flags so filesystems like btrfs/vfat receive only fs-specific o
       nil)))
 
 ;;; ---------------------------------------------------------------------------
-;;; Non-blocking poll(2) wait helper (reusable alien buffer — zero per-tick churn)
+;;; Non-blocking poll(2) wait helper (stack-allocated for <=64 fds; thread-safe)
 ;;; ---------------------------------------------------------------------------
 
-(defvar *pollfd-buf* nil)
-(defvar *pollfd-cap* 0)
+(defun %fill-pollfd-array (arr fds write-fds)
+  "Populate alien pollfd array ARR with FDS (POLLIN, plus POLLOUT if in WRITE-FDS)
+and any additional WRITE-FDS (POLLOUT only). Returns total nfds populated."
+  (let ((idx 0))
+    (dolist (fd fds)
+      (let ((slot (sb-alien:deref arr idx)))
+        (setf (sb-alien:slot slot 'fd) fd
+              (sb-alien:slot slot 'events) (if (and write-fds (member fd write-fds))
+                                               (logior +pollin+ +pollout+)
+                                               +pollin+)
+              (sb-alien:slot slot 'revents) 0))
+      (incf idx))
+    (dolist (wfd write-fds)
+      (unless (member wfd fds)
+        (let ((slot (sb-alien:deref arr idx)))
+          (setf (sb-alien:slot slot 'fd) wfd
+                (sb-alien:slot slot 'events) +pollout+
+                (sb-alien:slot slot 'revents) 0))
+        (incf idx)))
+    idx))
 
-(defun %ensure-pollfd-buf (needed)
-  (when (or (null *pollfd-buf*) (< *pollfd-cap* needed))
-    (when *pollfd-buf*
-      (sb-alien:free-alien *pollfd-buf*))
-    (let ((new-cap (max 64 (* 2 needed))))
-      (setf *pollfd-buf* (sb-alien:make-alien pollfd new-cap)
-            *pollfd-cap* new-cap)))
-  *pollfd-buf*)
-
-(defun poll-fds (fds timeout-ms)
-  "Wait up to TIMEOUT-MS milliseconds for POLLIN on integer file descriptors FDS.
-Returns number of ready fds (or 0 on timeout / EINTR)."
-  (let ((n (length fds)))
-    (if (zerop n)
-        (progn
-          (when (> timeout-ms 0)
-            (sleep (/ timeout-ms 1000.0d0)))
-          0)
-        (let ((arr (%ensure-pollfd-buf n)))
-          (loop for fd in fds
-                for idx from 0
-                do (let ((slot (sb-alien:deref arr idx)))
-                     (setf (sb-alien:slot slot 'fd) fd
-                           (sb-alien:slot slot 'events) +pollin+
-                           (sb-alien:slot slot 'revents) 0)))
-          (let ((rc (%c-poll arr n (max 0 (truncate timeout-ms)))))
-            (if (< rc 0) 0 rc))))))
+(defun poll-fds (fds timeout-ms &key write-fds)
+  "Wait up to TIMEOUT-MS milliseconds for POLLIN on integer descriptors FDS
+(and POLLOUT on WRITE-FDS). Returns number of ready fds (or 0 on timeout / EINTR)."
+  (let ((upper (+ (length fds) (length write-fds))))
+    (cond
+      ((zerop upper)
+       (when (> timeout-ms 0)
+         (sleep (/ timeout-ms 1000.0d0)))
+       0)
+      ((<= upper 64)
+       (sb-alien:with-alien ((arr (sb-alien:array pollfd 64)))
+         (let* ((ptr (sb-alien:cast arr (* pollfd)))
+                (nfds (%fill-pollfd-array ptr fds write-fds))
+                (rc (%c-poll ptr nfds (max 0 (truncate timeout-ms)))))
+           (if (< rc 0) 0 rc))))
+      (t
+       (let ((arr (sb-alien:make-alien pollfd upper)))
+         (unwind-protect
+              (let* ((nfds (%fill-pollfd-array arr fds write-fds))
+                     (rc (%c-poll arr nfds (max 0 (truncate timeout-ms)))))
+                (if (< rc 0) 0 rc))
+           (sb-alien:free-alien arr)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; PID 1 Orphan Reaping (safe alongside SBCL's sb-ext:run-program)
@@ -637,33 +662,109 @@ leaving *CGROUP-ROOT* process-free for delegation."
 (defvar *supervisor* nil
   "Active default SUPERVISOR instance.")
 
+(defvar *pending-signal-action* nil
+  "Power action keyword (:poweroff, :reboot, :halt) latched by async signal handlers.")
+
+(defvar *pending-signal-name* nil
+  "Signal name string latched by async signal handlers; logged safely on the main loop.")
+
+(defvar *signal-wakeup-read-fd* nil
+  "Read end of the non-blocking self-pipe nudged by PID 1 signal handlers.")
+
+(defvar *signal-wakeup-write-fd* nil
+  "Write end of the non-blocking self-pipe nudged by PID 1 signal handlers.")
+
+(defvar *signal-wakeup-byte-alien* nil
+  "Pre-allocated 1-byte alien buffer for async-signal-safe write(2) to the self-pipe.")
+
+(defun signal-wakeup-fd ()
+  "Return the non-blocking self-pipe read FD woken by PID 1 signal handlers, or NIL."
+  *signal-wakeup-read-fd*)
+
+(defun %ensure-signal-wakeup-pipe ()
+  "Create the non-blocking, close-on-exec self-pipe used by signal handlers to wake poll(2)."
+  (unless (and (integerp *signal-wakeup-read-fd*)
+               (integerp *signal-wakeup-write-fd*))
+    (handler-case
+        (multiple-value-bind (rfd wfd) (sb-posix:pipe)
+          (let ((ok nil))
+            (unwind-protect
+                 (progn
+                   (dolist (fd (list rfd wfd))
+                     (let ((fl (sb-posix:fcntl fd sb-posix:f-getfl)))
+                       (sb-posix:fcntl fd sb-posix:f-setfl (logior fl sb-posix:o-nonblock)))
+                     (sb-posix:fcntl fd sb-posix:f-setfd +fd-cloexec+))
+                   (unless *signal-wakeup-byte-alien*
+                     (let ((b (sb-alien:make-alien sb-alien:unsigned-char 1)))
+                       (setf (sb-alien:deref b 0) 1
+                             *signal-wakeup-byte-alien* b)))
+                   (setf *signal-wakeup-read-fd* rfd
+                         *signal-wakeup-write-fd* wfd
+                         ok t))
+              (unless ok
+                (ignore-errors (sb-posix:close rfd))
+                (ignore-errors (sb-posix:close wfd))))))
+      (error () nil)))
+  *signal-wakeup-read-fd*)
+
+(defun %drain-signal-wakeup-pipe ()
+  "Drain all queued wakeup bytes from the signal self-pipe without blocking."
+  (let ((rfd *signal-wakeup-read-fd*))
+    (when (and (integerp rfd) (>= rfd 0))
+      (sb-alien:with-alien ((buf (sb-alien:array sb-alien:unsigned-char 64)))
+        (let ((ptr (sb-alien:cast buf (* sb-alien:unsigned-char))))
+          (loop for n = (%c-raw-read rfd ptr 64)
+                while (> n 0)))))))
+
+(defun %latch-pid1-signal (action sig-name)
+  "Async-signal-safe PID 1 signal handler body.
+Only stores pre-allocated constants into simple special variables and writes 1 byte
+to the non-blocking self-pipe — zero heap allocation, CLOS, formatting, or logging."
+  (setf *pending-signal-action* action
+        *pending-signal-name* sig-name)
+  (let ((wfd *signal-wakeup-write-fd*)
+        (buf *signal-wakeup-byte-alien*))
+    (when (and (integerp wfd) buf)
+      (%c-raw-write wfd buf 1)))
+  nil)
+
+(defun %consume-pending-signal ()
+  "Atomically consume any latched PID 1 signal and drain the wakeup self-pipe.
+Returns (VALUES action sig-name) or (VALUES NIL NIL)."
+  (%drain-signal-wakeup-pipe)
+  (sb-sys:without-interrupts
+    (let ((action *pending-signal-action*)
+          (sig-name *pending-signal-name*))
+      (when action
+        (setf *pending-signal-action* nil
+              *pending-signal-name* nil))
+      (values action sig-name))))
+
 (defun install-pid1-signal-handlers (&key (pid (sb-posix:getpid)))
-  "Install safe signal handlers for graceful shutdown/reboot and disable hard CAD when PID 1."
+  "Install async-signal-safe handlers for graceful shutdown/reboot and disable hard CAD when PID 1.
+Handlers only latch flag globals and nudge a non-blocking self-pipe; logging and supervisor
+state transitions happen safely on the main loop via DRAIN-PENDING-SIGNALS."
   (when (= pid 1)
     ;; Ask kernel to send SIGINT to PID 1 on Ctrl-Alt-Del instead of instant hard reset
     (%c-reboot +rb-disable-cad+))
-  (flet ((request-action (action sig-name)
-           (when *supervisor*
-             (setf (supervisor-shutdown-action *supervisor*) action))
-           (record-log :info :init
-                       (format nil "Received ~A -> scheduling ~S" sig-name action)
-                       :data (list :signal sig-name :action action))))
-    (sb-sys:enable-interrupt sb-posix:sigterm
-                             (lambda (sig info ctx)
-                               (declare (ignore sig info ctx))
-                               (request-action :poweroff "SIGTERM")))
-    (sb-sys:enable-interrupt sb-posix:sigint
-                             (lambda (sig info ctx)
-                               (declare (ignore sig info ctx))
-                               (request-action :reboot "SIGINT")))
-    (sb-sys:enable-interrupt sb-posix:sigusr1
-                             (lambda (sig info ctx)
-                               (declare (ignore sig info ctx))
-                               (request-action :halt "SIGUSR1")))
-    (sb-sys:enable-interrupt sb-posix:sigusr2
-                             (lambda (sig info ctx)
-                               (declare (ignore sig info ctx))
-                               (request-action :poweroff "SIGUSR2"))))
+  (%ensure-signal-wakeup-pipe)
+  (%consume-pending-signal)
+  (sb-sys:enable-interrupt sb-posix:sigterm
+                           (lambda (sig info ctx)
+                             (declare (ignore sig info ctx))
+                             (%latch-pid1-signal :poweroff "SIGTERM")))
+  (sb-sys:enable-interrupt sb-posix:sigint
+                           (lambda (sig info ctx)
+                             (declare (ignore sig info ctx))
+                             (%latch-pid1-signal :reboot "SIGINT")))
+  (sb-sys:enable-interrupt sb-posix:sigusr1
+                           (lambda (sig info ctx)
+                             (declare (ignore sig info ctx))
+                             (%latch-pid1-signal :halt "SIGUSR1")))
+  (sb-sys:enable-interrupt sb-posix:sigusr2
+                           (lambda (sig info ctx)
+                             (declare (ignore sig info ctx))
+                             (%latch-pid1-signal :poweroff "SIGUSR2")))
   t)
 
 (defun execute-power-action (action &key (pid (sb-posix:getpid)))

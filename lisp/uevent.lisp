@@ -15,7 +15,6 @@
 (defconstant +sock-dgram+             2)
 (defconstant +netlink-kobject-uevent+ 15)
 (defconstant +uevent-group-kernel+    1)
-(defconstant +fd-cloexec+             1)
 (defconstant +max-uevent-packet-bytes+ 8192)
 (defconstant +max-uevent-properties+   64)
 

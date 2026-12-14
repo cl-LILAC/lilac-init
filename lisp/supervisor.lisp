@@ -21,6 +21,11 @@
   (:method ((server null))
     nil))
 
+(defgeneric control-server-write-poll-fds (server)
+  (:documentation "Return integer file descriptors with queued outbound writes to watch for POLLOUT.")
+  (:method ((server null))
+    nil))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Monotonic clock helper (immune to wall-clock jumps)
 ;;; ---------------------------------------------------------------------------
@@ -113,6 +118,10 @@
 ;;; ---------------------------------------------------------------------------
 
 (defparameter *max-service-log-line* 4096)
+(defparameter *max-service-drain-chars-per-tick* 65536
+  "Maximum characters drained per service per supervisor tick.")
+(defparameter *max-service-drain-lines-per-tick* 256
+  "Maximum log lines flushed per service per supervisor tick.")
 
 (defun %service-line-buffer (sup svc)
   (or (gethash (service-name svc) (supervisor-line-buffers sup))
@@ -127,26 +136,70 @@
         (record-log :info (service-name svc) line
                     :data (list :pid (service-pid svc) :stream :stdout))))))
 
-(defun %drain-service-output (sup svc &key flush-partial)
-  "Drain all immediately available characters from SVC's output stream without blocking."
+(defun %close-service-output-stream (svc)
+  "Close and clear SVC's output stream so its FD is removed from poll(2)."
   (let ((stream (service-output-stream svc)))
-    (when (and stream (open-stream-p stream))
-      (let ((buf (%service-line-buffer sup svc)))
-        (handler-case
-            (loop for ch = (read-char-no-hang stream nil :eof)
-                  while (and ch (not (eq ch :eof)))
-                  do (cond
-                       ((char= ch #\Newline)
-                        (%flush-service-line-buffer sup svc))
-                       ((char= ch #\Return)
-                        nil)
-                       (t
-                        (vector-push-extend ch buf)
-                        (when (>= (fill-pointer buf) *max-service-log-line*)
-                          (%flush-service-line-buffer sup svc)))))
-          (error () nil)))
-      (when flush-partial
-        (%flush-service-line-buffer sup svc)))))
+    (when stream
+      (ignore-errors (close stream))
+      (setf (service-output-stream svc) nil))))
+
+(defun %service-output-fd (svc)
+  "Return the open integer FD backing SVC's captured stdout stream, or NIL."
+  (let ((stream (service-output-stream svc)))
+    (when (and stream (open-stream-p stream) (typep stream 'sb-sys:fd-stream))
+      (let ((fd (ignore-errors (sb-sys:fd-stream-fd stream))))
+        (when (and (integerp fd) (>= fd 0))
+          fd)))))
+
+(defun %drain-service-output (sup svc &key flush-partial
+                                        (max-chars *max-service-drain-chars-per-tick*)
+                                        (max-lines *max-service-drain-lines-per-tick*))
+  "Drain immediately available characters from SVC's output stream without blocking.
+Caps per-tick reads to MAX-CHARS / MAX-LINES so a noisy service cannot starve PID 1,
+and closes + clears SERVICE-OUTPUT-STREAM immediately on :EOF or stream error so
+poll(2) never busy-spins on POLLHUP."
+  (let ((stream (service-output-stream svc)))
+    (cond
+      ((null stream)
+       (when flush-partial
+         (%flush-service-line-buffer sup svc)))
+      ((not (open-stream-p stream))
+       (%flush-service-line-buffer sup svc)
+       (setf (service-output-stream svc) nil))
+      (t
+       (let ((buf (%service-line-buffer sup svc))
+             (chars-read 0)
+             (lines-flushed 0)
+             (hit-eof-or-error nil))
+         (handler-case
+             (loop while (and (or (null max-chars) (< chars-read max-chars))
+                              (or (null max-lines) (< lines-flushed max-lines)))
+                   for ch = (read-char-no-hang stream nil :eof)
+                   do (cond
+                        ((null ch)
+                         (return))
+                        ((eq ch :eof)
+                         (setf hit-eof-or-error t)
+                         (return))
+                        (t
+                         (incf chars-read)
+                         (cond
+                           ((char= ch #\Newline)
+                            (%flush-service-line-buffer sup svc)
+                            (incf lines-flushed))
+                           ((char= ch #\Return)
+                            nil)
+                           (t
+                            (vector-push-extend ch buf)
+                            (when (>= (fill-pointer buf) *max-service-log-line*)
+                              (%flush-service-line-buffer sup svc)
+                              (incf lines-flushed)))))))
+           (error ()
+             (setf hit-eof-or-error t)))
+         (when (or hit-eof-or-error flush-partial)
+           (%flush-service-line-buffer sup svc))
+         (when hit-eof-or-error
+           (%close-service-output-stream svc)))))))
 
 (defun %close-notify-fifo (svc)
   (when (%service-notify-fd svc)
@@ -159,16 +212,16 @@
 (defun %close-service-process (sup svc)
   (%drain-service-output sup svc :flush-partial t)
   (%close-notify-fifo svc)
-  (when (service-output-stream svc)
-    (ignore-errors (close (service-output-stream svc)))
-    (setf (service-output-stream svc) nil))
+  (%close-service-output-stream svc)
   (when (service-process svc)
     (ignore-errors (sb-ext:process-close (service-process svc)))
     (setf (service-process svc) nil))
   (setf (service-pid svc) nil
         (service-ready-p svc) nil
         (%service-readiness-deadline svc) nil
-        (%service-trial-promote-deadline svc) nil))
+        (%service-trial-promote-deadline svc) nil
+        (%service-stop-deadline svc) nil
+        (%service-pending-action svc) nil))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Readiness Helpers (:immediate | (:path ...) | :notify-fd | :control-ack)
@@ -533,19 +586,25 @@ Returns (VALUES cmd active-gen-id)."
 
 (defun %start-ordered-services (sup order)
   (dolist (svc order)
-    (unless (member (service-state svc) '(:running :starting :waiting))
-      (setf (service-restart-count svc) 0
-            (service-next-restart-time svc) nil)
-      (cond
-        ((%hard-dependencies-ready-p svc)
-         (%spawn-service-now sup svc))
-        ((%failed-hard-dependency svc)
-         (let ((bad (%failed-hard-dependency svc)))
-           (%record-service-failure sup svc :dependency-failed
-                                    (format nil "Hard dependency ~S is not healthy" bad)
-                                    nil)))
-        (t
-         (%set-service-state sup svc :waiting))))))
+    (cond
+      ((member (service-state svc) '(:running :starting :waiting))
+       nil)
+      ((eq (service-state svc) :stopping)
+       ;; Service is already winding down asynchronously; queue restart once exit completes
+       (setf (%service-pending-action svc) :restart))
+      (t
+       (setf (service-restart-count svc) 0
+             (service-next-restart-time svc) nil)
+       (cond
+         ((%hard-dependencies-ready-p svc)
+          (%spawn-service-now sup svc))
+         ((%failed-hard-dependency svc)
+          (let ((bad (%failed-hard-dependency svc)))
+            (%record-service-failure sup svc :dependency-failed
+                                     (format nil "Hard dependency ~S is not healthy" bad)
+                                     nil)))
+         (t
+          (%set-service-state sup svc :waiting)))))))
 
 (defun start-service (sup name)
   "Start service NAME, its hard dependencies, and any registered soft :WANTS in order.
@@ -565,25 +624,13 @@ and spawn automatically as soon as those dependencies become :RUNNING."
         (%start-ordered-services sup order)
         order))))
 
-(defun stop-service (sup name &key (timeout 2.0))
-  "Stop service NAME gracefully (SIGTERM -> timeout -> cgroup.kill + SIGKILL)."
-  (let ((svc (find-service name :errorp t)))
-    (setf (service-next-restart-time svc) nil)
-    (let ((proc (service-process svc)))
-      (when (and proc (sb-ext:process-alive-p proc))
-        (ignore-errors (sb-ext:process-kill proc sb-posix:sigterm))
-        (let ((deadline (+ (%monotonic-seconds) timeout)))
-          (loop while (and (sb-ext:process-alive-p proc)
-                           (< (%monotonic-seconds) deadline))
-                do (%drain-service-output sup svc)
-                   (sleep 0.01)))
-        (when (sb-ext:process-alive-p proc)
-          (record-log :warn :service
-                      (format nil "Service ~S did not exit on SIGTERM; escalating to SIGKILL" name)
-                      :data (list :name name :pid (service-pid svc)))
-          (kill-service-cgroup (service-cgroup svc))
-          (ignore-errors (sb-ext:process-kill proc sb-posix:sigkill))
-          (ignore-errors (sb-ext:process-wait proc)))))
+(defun %finish-stop-service (sup svc)
+  "Finalize a stopped service (cgroup cleanup, fd close, :STOPPED transition)
+and execute any deferred :RESTART action."
+  (let ((pending (%service-pending-action svc))
+        (name (service-name svc)))
+    (setf (%service-pending-action svc) nil
+          (%service-stop-deadline svc) nil)
     ;; Clean any remaining grandchildren in its cgroup2
     (kill-service-cgroup (service-cgroup svc))
     (%close-service-process sup svc)
@@ -591,28 +638,110 @@ and spawn automatically as soon as those dependencies become :RUNNING."
     (record-log :info :service
                 (format nil "Stopped service ~S" name)
                 :data (list :name name))
+    (when (eq pending :restart)
+      (setf (service-restart-count svc) 0
+            (service-next-restart-time svc) nil)
+      (start-service sup name))
     svc))
 
-(defun restart-service (sup name)
-  (stop-service sup name)
-  (start-service sup name))
+(defun %begin-stop-service (sup svc &key (timeout 2.0) pending-action)
+  "Initiate non-blocking graceful shutdown (SIGTERM -> :STOPPING state).
+POLL-SERVICES finishes teardown (and runs PENDING-ACTION when :RESTART) upon exit,
+or escalates to cgroup.kill + SIGKILL if STOP-DEADLINE expires."
+  (let ((proc (service-process svc))
+        (now (%monotonic-seconds)))
+    (setf (service-next-restart-time svc) nil
+          (%service-readiness-deadline svc) nil
+          (%service-trial-promote-deadline svc) nil
+          (%service-pending-action svc) pending-action)
+    (let ((new-deadline (+ now timeout)))
+      (if (eq (service-state svc) :stopping)
+          (when (or (null (%service-stop-deadline svc))
+                    (< new-deadline (%service-stop-deadline svc)))
+            (setf (%service-stop-deadline svc) new-deadline))
+          (progn
+            (setf (%service-stop-deadline svc) new-deadline)
+            (when (and proc (sb-ext:process-alive-p proc))
+              (ignore-errors (sb-ext:process-kill proc sb-posix:sigterm)))
+            (%set-service-state sup svc :stopping))))
+    svc))
+
+(defun stop-service (sup name &key (timeout 2.0) (wait nil wait-supplied-p))
+  "Stop service NAME gracefully (SIGTERM -> timeout -> cgroup.kill + SIGKILL).
+When WAIT is NIL (the default while SUP is running its event loop), initiates
+asynchronous shutdown in :STOPPING state without blocking PID 1. When WAIT is T
+(the default outside a running loop or during shutdown), waits synchronously up
+to TIMEOUT seconds."
+  (let* ((svc (find-service name :errorp t))
+         (effective-wait (if wait-supplied-p
+                             wait
+                             (not (and sup (supervisor-running-p sup)))))
+         (proc (service-process svc)))
+    (setf (service-next-restart-time svc) nil
+          (%service-readiness-deadline svc) nil
+          (%service-trial-promote-deadline svc) nil
+          (%service-pending-action svc) nil)
+    (cond
+      ((not (and proc (sb-ext:process-alive-p proc)))
+       (%finish-stop-service sup svc))
+      ((not effective-wait)
+       (%begin-stop-service sup svc :timeout timeout :pending-action nil))
+      (t
+       (unless (eq (service-state svc) :stopping)
+         (ignore-errors (sb-ext:process-kill proc sb-posix:sigterm)))
+       (let ((deadline (+ (%monotonic-seconds) timeout)))
+         (loop while (and (sb-ext:process-alive-p proc)
+                          (< (%monotonic-seconds) deadline))
+               do (%drain-service-output sup svc)
+                  (let* ((rem-ms (max 1 (min 10 (round (* 1000.0d0
+                                                          (- deadline (%monotonic-seconds)))))))
+                         (out-fd (%service-output-fd svc)))
+                    (if out-fd
+                        (poll-fds (list out-fd) rem-ms)
+                        (sleep (/ rem-ms 1000.0d0))))))
+       (when (sb-ext:process-alive-p proc)
+         (record-log :warn :service
+                     (format nil "Service ~S did not exit on SIGTERM; escalating to SIGKILL" name)
+                     :data (list :name name :pid (service-pid svc)))
+         (kill-service-cgroup (service-cgroup svc))
+         (ignore-errors (sb-ext:process-kill proc sb-posix:sigkill))
+         (ignore-errors (sb-ext:process-wait proc)))
+       (%finish-stop-service sup svc)))))
+
+(defun restart-service (sup name &key (timeout 2.0) (wait nil wait-supplied-p))
+  "Restart service NAME. Non-blocking when SUP is running unless :WAIT T is supplied."
+  (let* ((svc (find-service name :errorp t))
+         (effective-wait (if wait-supplied-p
+                             wait
+                             (not (and sup (supervisor-running-p sup)))))
+         (proc (service-process svc)))
+    (if (and (not effective-wait) proc (sb-ext:process-alive-p proc))
+        (%begin-stop-service sup svc :timeout timeout :pending-action :restart)
+        (progn
+          (stop-service sup name :timeout timeout :wait effective-wait)
+          (start-service sup name)))))
 
 (defmethod %restart-services-for-slot ((sup supervisor) slot)
-  (dolist (svc (list-services))
-    (when (eq (service-generation-slot svc) slot)
-      (when (member (service-state svc) '(:running :starting :waiting :backoff :failed))
-        (setf (service-restart-count svc) 0
-              (service-next-restart-time svc) nil)
-        (stop-service sup (service-name svc))
-        (start-service sup (service-name svc))))))
+  (let ((targets '()))
+    (maphash (lambda (_k svc)
+               (declare (ignore _k))
+               (when (and (eq (service-generation-slot svc) slot)
+                          (member (service-state svc)
+                                  '(:running :starting :waiting :backoff :failed :stopping)))
+                 (push svc targets)))
+             *services*)
+    (dolist (svc targets)
+      (setf (service-restart-count svc) 0
+            (service-next-restart-time svc) nil)
+      (restart-service sup (service-name svc)))))
 
 (defun stop-all-services (sup &key (timeout 2.0))
   "Stop all active services in reverse dependency order."
   (let ((order (ignore-errors (reverse (resolve-start-order)))))
     (dolist (svc (or order (list-services)))
-      (when (member (service-state svc) '(:running :starting :waiting :backoff))
+      (when (member (service-state svc) '(:running :starting :waiting :backoff :stopping))
         (handler-case
-            (stop-service sup (service-name svc) :timeout timeout)
+            (stop-service sup (service-name svc) :timeout timeout :wait t)
           (error (c)
             (record-log :error :service
                         (format nil "Error stopping service ~S during shutdown: ~A"
@@ -644,95 +773,150 @@ and spawn automatically as soon as those dependencies become :RUNNING."
                       (format nil "exited with code ~D" code))))
          (%record-service-failure sup svc reason msg code))))))
 
+(defun drain-pending-signals (&optional (sup *supervisor*))
+  "Safely process any signal latched by async PID 1 signal handlers on the main loop.
+Sets SUPERVISOR-SHUTDOWN-ACTION on SUP, logs the signal, and returns (VALUES action sig-name)."
+  (multiple-value-bind (action sig-name) (%consume-pending-signal)
+    (when action
+      (let ((label (or sig-name "SIGNAL")))
+        (when sup
+          (setf (supervisor-shutdown-action sup) action))
+        (record-log :info :init
+                    (format nil "Received ~A -> scheduling ~S" label action)
+                    :data (list :signal label :action action))
+        (values action label)))))
+
 (defun poll-services (sup)
-  "Drain output pipes, advance readiness, wake :WAITING dependents, detect exits, and run backoffs."
+  "Drain output pipes, advance readiness, progress :STOPPING escalations, wake :WAITING
+dependents, detect exits, and run backoffs — iterating *SERVICES* directly with zero sorting."
   (let ((now (%monotonic-seconds)))
-    (dolist (svc (list-services))
-      (case (service-state svc)
-        (:starting
-         (%drain-service-output sup svc)
-         (let ((proc (service-process svc)))
-           (if (and proc (not (sb-ext:process-alive-p proc)))
-               (%handle-exited-service sup svc)
-               (%check-service-readiness sup svc now))))
-        (:running
-         (%drain-service-output sup svc)
-         (let ((proc (service-process svc)))
-           (if (and proc (not (sb-ext:process-alive-p proc)))
-               (%handle-exited-service sup svc)
-               (let ((dl (%service-trial-promote-deadline svc)))
-                 (when (and dl (>= now dl) (service-generation-slot svc))
-                   (setf (%service-trial-promote-deadline svc) nil)
-                   (ignore-errors
-                     (confirm-generation-healthy (service-generation-slot svc)
-                                                 :reason :grace-elapsed
-                                                 :supervisor sup)))))))
-        (:waiting
-         (cond
-           ((%hard-dependencies-ready-p svc)
-            (%spawn-service-now sup svc))
-           ((%failed-hard-dependency svc)
-            (let ((bad (%failed-hard-dependency svc)))
-              (%record-service-failure sup svc :dependency-failed
-                                       (format nil "Hard dependency ~S failed" bad)
-                                       nil)))))
-        (:backoff
-         (let ((due (service-next-restart-time svc)))
-           (when (and due (>= now due))
-             (if (%hard-dependencies-ready-p svc)
-                 (%spawn-service-now sup svc)
-                 (%set-service-state sup svc :waiting)))))))))
+    (maphash
+     (lambda (_k svc)
+       (declare (ignore _k))
+       (case (service-state svc)
+         (:starting
+          (%drain-service-output sup svc)
+          (let ((proc (service-process svc)))
+            (if (and proc (not (sb-ext:process-alive-p proc)))
+                (%handle-exited-service sup svc)
+                (%check-service-readiness sup svc now))))
+         (:running
+          (%drain-service-output sup svc)
+          (let ((proc (service-process svc)))
+            (if (and proc (not (sb-ext:process-alive-p proc)))
+                (%handle-exited-service sup svc)
+                (let ((dl (%service-trial-promote-deadline svc)))
+                  (when (and dl (>= now dl) (service-generation-slot svc))
+                    (setf (%service-trial-promote-deadline svc) nil)
+                    (ignore-errors
+                      (confirm-generation-healthy (service-generation-slot svc)
+                                                  :reason :grace-elapsed
+                                                  :supervisor sup)))))))
+         (:stopping
+          (%drain-service-output sup svc)
+          (let ((proc (service-process svc))
+                (dl (%service-stop-deadline svc)))
+            (cond
+              ((or (null proc) (not (sb-ext:process-alive-p proc)))
+               (%finish-stop-service sup svc))
+              ((and dl (>= now dl))
+               (record-log :warn :service
+                           (format nil "Service ~S did not exit on SIGTERM; escalating to SIGKILL"
+                                   (service-name svc))
+                           :data (list :name (service-name svc) :pid (service-pid svc)))
+               (kill-service-cgroup (service-cgroup svc))
+               (ignore-errors (sb-ext:process-kill proc sb-posix:sigkill))
+               ;; Advance deadline so we re-check without re-logging every tick
+               (setf (%service-stop-deadline svc) (+ now 0.5))))))
+         (:waiting
+          (cond
+            ((%hard-dependencies-ready-p svc)
+             (%spawn-service-now sup svc))
+            ((%failed-hard-dependency svc)
+             (let ((bad (%failed-hard-dependency svc)))
+               (%record-service-failure sup svc :dependency-failed
+                                        (format nil "Hard dependency ~S failed" bad)
+                                        nil)))))
+         (:backoff
+          (let ((due (service-next-restart-time svc)))
+            (when (and due (>= now due))
+              (if (%hard-dependencies-ready-p svc)
+                  (%spawn-service-now sup svc)
+                  (%set-service-state sup svc :waiting)))))))
+     *services*)))
 
 (defun %supervisor-poll-fds (sup)
-  "Gather all non-blocking fds (control server + uevent netlink + notify FIFOs + child stdout) for poll(2)."
+  "Gather all non-blocking read fds (control server + signal self-pipe + uevent netlink
++ notify FIFOs + open child stdout pipes) for poll(2)."
   (let ((fds (when (supervisor-socket-server sup)
                (copy-list (control-server-poll-fds (supervisor-socket-server sup))))))
+    (let ((sfd (signal-wakeup-fd)))
+      (when (and (integerp sfd) (>= sfd 0))
+        (pushnew sfd fds)))
     (let ((ufd (uevent-monitor-fd (supervisor-uevent-monitor sup))))
       (when (and (integerp ufd) (>= ufd 0))
         (pushnew ufd fds)))
-    (dolist (svc (list-services))
-      (let ((nfd (%service-notify-fd svc)))
-        (when (and (integerp nfd) (>= nfd 0))
-          (pushnew nfd fds)))
-      (let ((stream (service-output-stream svc)))
-        (when (and stream (open-stream-p stream) (typep stream 'sb-sys:fd-stream))
-          (let ((fd (ignore-errors (sb-sys:fd-stream-fd stream))))
-            (when (and (integerp fd) (>= fd 0))
-              (pushnew fd fds))))))
+    (maphash
+     (lambda (_k svc)
+       (declare (ignore _k))
+       (let ((nfd (%service-notify-fd svc)))
+         (when (and (integerp nfd) (>= nfd 0))
+           (pushnew nfd fds)))
+       (let ((ofd (%service-output-fd svc)))
+         (when ofd
+           (pushnew ofd fds))))
+     *services*)
     fds))
 
 (defun %supervisor-next-timeout-ms (sup)
-  "Compute poll(2) timeout in ms, clamped to nearest backoff or readiness deadline."
+  "Compute poll(2) timeout in ms, clamped to nearest backoff, stopping, or readiness deadline.
+Only uses a short 25ms ceiling while a service is actively in :STARTING with (:path ...)
+readiness or actively in :STOPPING."
   (let ((max-ms (max 5 (round (* 1000.0d0 (supervisor-tick-seconds sup)))))
         (now (%monotonic-seconds)))
-    (dolist (svc (list-services))
-      (case (service-state svc)
-        (:backoff
-         (let ((due (service-next-restart-time svc)))
-           (when due
-             (let ((rem-ms (max 1 (round (* 1000.0d0 (- due now))))))
-               (when (< rem-ms max-ms)
-                 (setf max-ms rem-ms))))))
-        (:running
-         (let ((dl (%service-trial-promote-deadline svc)))
-           (when dl
-             (let ((rem-ms (max 1 (round (* 1000.0d0 (- dl now))))))
-               (when (< rem-ms max-ms)
-                 (setf max-ms rem-ms))))))
-        (:starting
-         (when (and (consp (service-readiness svc))
-                    (eq (first (service-readiness svc)) :path))
-           ;; Path-based readiness checks probe-file promptly (25ms ceiling)
-           (setf max-ms (min max-ms 25)))
-         (let ((dl (%service-readiness-deadline svc)))
-           (when dl
-             (let ((rem-ms (max 1 (round (* 1000.0d0 (- dl now))))))
-               (when (< rem-ms max-ms)
-                 (setf max-ms rem-ms))))))))
+    (maphash
+     (lambda (_k svc)
+       (declare (ignore _k))
+       (case (service-state svc)
+         (:backoff
+          (let ((due (service-next-restart-time svc)))
+            (when due
+              (let ((rem-ms (max 1 (round (* 1000.0d0 (- due now))))))
+                (when (< rem-ms max-ms)
+                  (setf max-ms rem-ms))))))
+         (:running
+          (let ((dl (%service-trial-promote-deadline svc)))
+            (when dl
+              (let ((rem-ms (max 1 (round (* 1000.0d0 (- dl now))))))
+                (when (< rem-ms max-ms)
+                  (setf max-ms rem-ms))))))
+         (:stopping
+          (setf max-ms (min max-ms 25))
+          (let ((dl (%service-stop-deadline svc)))
+            (when dl
+              (let ((rem-ms (max 1 (round (* 1000.0d0 (- dl now))))))
+                (when (< rem-ms max-ms)
+                  (setf max-ms rem-ms))))))
+         (:waiting
+          (when (or (%hard-dependencies-ready-p svc)
+                    (%failed-hard-dependency svc))
+            (setf max-ms (min max-ms 1))))
+         (:starting
+          (when (and (consp (service-readiness svc))
+                     (eq (first (service-readiness svc)) :path))
+            ;; Path-based readiness checks probe-file promptly (25ms ceiling)
+            (setf max-ms (min max-ms 25)))
+          (let ((dl (%service-readiness-deadline svc)))
+            (when dl
+              (let ((rem-ms (max 1 (round (* 1000.0d0 (- dl now))))))
+                (when (< rem-ms max-ms)
+                  (setf max-ms rem-ms))))))))
+     *services*)
     max-ms))
 
 (defun supervisor-step (sup)
-  "Execute one non-blocking tick of the supervisor (control channels + uevents + orphans + services)."
+  "Execute one non-blocking tick of the supervisor (signals + control channels + uevents + orphans + services)."
+  (drain-pending-signals sup)
   (when (supervisor-socket-server sup)
     (poll-control-server (supervisor-socket-server sup) sup))
   (when (supervisor-uevent-monitor sup)
@@ -766,7 +950,9 @@ and spawn automatically as soon as those dependencies become :RUNNING."
                   (when (and (supervisor-running-p sup)
                              (null (supervisor-shutdown-action sup)))
                     (poll-fds (%supervisor-poll-fds sup)
-                              (%supervisor-next-timeout-ms sup))))
+                              (%supervisor-next-timeout-ms sup)
+                              :write-fds (control-server-write-poll-fds
+                                          (supervisor-socket-server sup)))))
       (setf (supervisor-running-p sup) nil)
       (stop-all-services sup)))
   (supervisor-shutdown-action sup))

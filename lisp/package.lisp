@@ -100,6 +100,8 @@
    #:kill-service-cgroup
    #:read-cgroup-stats
    #:install-pid1-signal-handlers
+   #:signal-wakeup-fd
+   #:drain-pending-signals
    #:execute-power-action
    ;; Netlink kobject uevent hotplug monitor
    #:uevent-monitor
@@ -165,6 +167,7 @@
    ;; Unix domain socket + serial control server & client
    #:*default-control-socket-path*
    #:*max-control-clients*
+   #:*max-control-outbound-bytes*
    #:control-server
    #:control-server-socket-path
    #:control-client-conn
@@ -173,6 +176,7 @@
    #:stop-control-server
    #:attach-control-serial
    #:control-server-poll-fds
+   #:control-server-write-poll-fds
    #:poll-control-server
    #:broadcast-control-event
    #:connect-control-client

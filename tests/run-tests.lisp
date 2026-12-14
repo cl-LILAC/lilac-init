@@ -1519,5 +1519,238 @@
       (ignore-errors
         (sb-ext:run-program "/bin/rm" (list "-rf" tmp-dir) :wait t)))))
 
+;;; ===========================================================================
+;;; Part H: PID 1 Performance & Async-Safety Regression Tests (Wave 1C)
+;;; ===========================================================================
+
+(format t "~&Running PID 1 performance & async-safety tests (EOF/POLLHUP, drain cap, broadcast EAGAIN, signals)...~%")
+
+;; H1. :EOF on child stdout flushes partial line, closes stream, removes FD from %supervisor-poll-fds,
+;;     and non-blocking stop-service (:wait nil) transitions through :STOPPING -> :STOPPED
+(clear-services)
+(setf *log-ring* (make-log-ring :capacity 1024))
+
+(define-service :eof-svc
+  :command '("/bin/sh" "-c" "printf 'partial-before-eof'; exec 1>&- 2>&-; exec sleep 30")
+  :autostart nil
+  :restart-policy :never
+  :description "Closes stdout/stderr while remaining alive")
+
+(let ((sup (make-supervisor :tick-seconds 0.05 :reap-orphans-p nil)))
+  (unwind-protect
+       (progn
+         (let* ((svc (start-service sup :eof-svc))
+                (orig-fd (cl-init::%service-output-fd svc)))
+           (check "started service exposes open stdout FD in %supervisor-poll-fds"
+                  (and (integerp orig-fd)
+                       (not (null (member orig-fd (cl-init::%supervisor-poll-fds sup))))))
+           (let ((closed-on-eof
+                   (wait-until (lambda ()
+                                 (poll-services sup)
+                                 (null (service-output-stream svc)))
+                               :timeout 3.0)))
+             (check ":eof on child stdout closes service-output-stream while child stays :RUNNING"
+                    (and closed-on-eof
+                         (null (service-output-stream svc))
+                         (eq (service-state svc) :running)
+                         (service-process svc)
+                         (sb-ext:process-alive-p (service-process svc))))
+             (check ":eof removes closed stdout FD from %supervisor-poll-fds (no POLLHUP busy-spin)"
+                    (null (member orig-fd (cl-init::%supervisor-poll-fds sup))))
+             (check ":eof flushes trailing partial line buffer into structured logs"
+                    (not (null (member "partial-before-eof"
+                                       (mapcar #'log-record-message
+                                               (recent-logs :limit 20 :subsystem :eof-svc))
+                                       :test #'string=)))))
+           ;; Non-blocking stop-service (:wait nil)
+           (let ((t0 (cl-init::%monotonic-seconds)))
+             (stop-service sup :eof-svc :timeout 1.0 :wait nil)
+             (let ((elapsed (- (cl-init::%monotonic-seconds) t0)))
+               (check "non-blocking stop-service returns immediately in :STOPPING without stalling PID 1"
+                      (and (< elapsed 0.2d0)
+                           (member (service-state svc) '(:stopping :stopped))))))
+           (check "poll-services completes async :STOPPING transition to :STOPPED"
+                  (and (wait-until (lambda ()
+                                     (poll-services sup)
+                                     (eq (service-state svc) :stopped))
+                                   :timeout 2.0)
+                       (null (service-process svc))))))
+    (ignore-errors (stop-service sup :eof-svc :timeout 0.5 :wait t))))
+
+;; H2. Per-tick drain cap bounds noisy child stdout (max-lines & max-chars) and closes on :EOF
+(clear-services)
+(setf *log-ring* (make-log-ring :capacity 1024))
+
+(let* ((sup (make-supervisor :tick-seconds 0.05 :reap-orphans-p nil))
+       (noisy-text (with-output-to-string (out)
+                     (dotimes (i 100)
+                       (format out "noisy-line-~D~%" i))))
+       (svc (make-instance 'service
+                           :name :noisy-unit
+                           :command '("/bin/true")
+                           :output-stream (make-string-input-stream noisy-text))))
+  (cl-init::%drain-service-output sup svc :max-lines 10 :max-chars 65536)
+  (let ((after-first (length (recent-logs :limit 200 :subsystem :noisy-unit))))
+    (check "per-tick drain cap bounds flushed lines to max-lines while keeping stream open"
+           (and (= after-first 10)
+                (not (null (service-output-stream svc)))
+                (open-stream-p (service-output-stream svc)))))
+  ;; Cap by max-chars on a long line
+  (let ((svc-chars (make-instance 'service
+                                  :name :noisy-chars
+                                  :command '("/bin/true")
+                                  :output-stream (make-string-input-stream
+                                                  (concatenate 'string
+                                                               (make-string 120 :initial-element #\x)
+                                                               (string #\Newline))))))
+    (cl-init::%drain-service-output sup svc-chars :max-chars 50 :max-lines 100)
+    (check "per-tick drain cap bounds read characters to max-chars without consuming full stream"
+           (and (zerop (length (recent-logs :limit 20 :subsystem :noisy-chars)))
+                (not (null (service-output-stream svc-chars)))))
+    (cl-init::%drain-service-output sup svc-chars :max-chars 200 :max-lines 100)
+    (check "subsequent drain finishes line and closes stream on :EOF"
+           (and (= (length (recent-logs :limit 20 :subsystem :noisy-chars)) 1)
+                (= (length (log-record-message
+                            (first (recent-logs :limit 20 :subsystem :noisy-chars))))
+                   120)
+                (null (service-output-stream svc-chars))))))
+
+;; H3. broadcast-control-event serializes once, buffers EAGAIN non-blockingly, flushes via POLLOUT,
+;;     and drops wedged clients exceeding *max-control-outbound-bytes*
+(defstruct broadcast-print-probe (count 0))
+(defmethod print-object ((obj broadcast-print-probe) stream)
+  (incf (broadcast-print-probe-count obj))
+  (write-string ":probed" stream))
+
+(let* ((sock-path (format nil "/tmp/cl-init-bcast-test-~D.sock" (sb-posix:getpid)))
+       (srv (start-control-server sock-path))
+       (sup (make-supervisor :socket-server srv :tick-seconds 0.05 :reap-orphans-p nil))
+       (c1 nil)
+       (c2 nil)
+       (c3 nil))
+  (unwind-protect
+       (progn
+         (setf c1 (connect-control-client sock-path)
+               c2 (connect-control-client sock-path)
+               c3 (connect-control-client sock-path))
+         (poll-control-server srv sup)
+         (dolist (pair (list (cons c1 901) (cons c2 902) (cons c3 903)))
+           (write-control-message (car pair)
+                                  `(:id ,(cdr pair) :op :subscribe-events :args (:topics (:service)))))
+         (poll-control-server srv sup)
+         (dolist (c (list c1 c2 c3))
+           (read-control-message c :timeout-seconds 2.0))
+
+         ;; 0 subscribers on :uevent -> 0 serializations
+         (let ((probe0 (make-broadcast-print-probe)))
+           (broadcast-control-event srv (list :event :skip-ev :topic :uevent
+                                              :timestamp 1 :data (list :probe probe0)))
+           (check "broadcast-control-event skips serialization when no clients subscribe to topic"
+                  (= (broadcast-print-probe-count probe0) 0)))
+
+         ;; 3 subscribers on :service -> exactly 1 serialization
+         (let ((probe1 (make-broadcast-print-probe)))
+           (broadcast-control-event srv (list :event :probe-ev :topic :service
+                                              :timestamp 1 :data (list :probe probe1)))
+           (let ((m1 (read-control-message c1 :timeout-seconds 2.0))
+                 (m2 (read-control-message c2 :timeout-seconds 2.0))
+                 (m3 (read-control-message c3 :timeout-seconds 2.0)))
+             (check "broadcast-control-event serializes once across 3 subscribed clients"
+                    (and (= (broadcast-print-probe-count probe1) 1)
+                         (eq (getf m1 :event) :probe-ev)
+                         (eq (getf m2 :event) :probe-ev)
+                         (eq (getf m3 :event) :probe-ev)
+                         (eq (getf (getf m1 :data) :probe) :probed)))))
+
+         ;; Drop c2 & c3 so only c1 remains for EAGAIN backpressure testing
+         (close-control-client c2) (setf c2 nil)
+         (close-control-client c3) (setf c3 nil)
+         (poll-control-server srv sup)
+
+         (let* ((sconn (first (cl-init::control-server-clients srv)))
+                (sfd (sb-bsd-sockets:socket-file-descriptor (cl-init::conn-socket sconn)))
+                (pad (make-string 4096 :initial-element #\a))
+                (sent 0))
+           ;; Fill kernel socket buffer to trigger real EAGAIN while keeping queue under 512 KiB
+           (let ((*max-control-outbound-bytes* (* 512 1024))
+                 (t0 (cl-init::%monotonic-seconds)))
+             (loop for seq from 1 to 512 do
+               (broadcast-control-event srv (list :event :burst-test
+                                                  :topic :service
+                                                  :timestamp 1
+                                                  :data (list :seq seq :pad pad)))
+               (incf sent)
+               (when (>= (cl-init::conn-out-queued-bytes sconn) 8192)
+                 (return)))
+             (let ((elapsed (- (cl-init::%monotonic-seconds) t0)))
+               (check "broadcast buffers EAGAIN non-blockingly without dropping subscriber"
+                      (and (< elapsed 0.5d0)
+                           (not (cl-init::conn-closed-p sconn))
+                           (>= (cl-init::conn-out-queued-bytes sconn) 8192)
+                           (not (null (member sfd (control-server-write-poll-fds srv))))))))
+           ;; Drain all queued + in-flight frames in order via chunked read-control-message + POLLOUT flush
+           (let ((received 0)
+                 (in-order t))
+             (loop while (< received sent) do
+               (poll-control-server srv sup)
+               (let ((msg (read-control-message c1 :timeout-seconds 2.0)))
+                 (unless (and (eq (getf msg :event) :burst-test)
+                              (eql (getf (getf msg :data) :seq) (1+ received)))
+                   (setf in-order nil))
+                 (incf received)))
+             (poll-control-server srv sup)
+             (check "queued EAGAIN frames flush intact and in order once client reads"
+                    (and in-order
+                         (= received sent)
+                         (zerop (cl-init::conn-out-queued-bytes sconn))
+                         (null (control-server-write-poll-fds srv)))))
+           ;; Exceeding *max-control-outbound-bytes* drops a permanently wedged client cleanly
+           (let ((*max-control-outbound-bytes* 4096))
+             (loop repeat 512
+                   while (not (cl-init::conn-closed-p sconn))
+                   do (broadcast-control-event srv (list :event :overflow-test
+                                                         :topic :service
+                                                         :timestamp 1
+                                                         :data (list :pad pad))))
+             (check "wedged subscriber exceeding *max-control-outbound-bytes* is dropped cleanly"
+                    (cl-init::conn-closed-p sconn)))))
+    (when c1 (close-control-client c1))
+    (when c2 (close-control-client c2))
+    (when c3 (close-control-client c3))
+    (stop-control-server srv)))
+
+;; H4. Async-signal-safe PID 1 signal handlers latch flags + self-pipe without logging in signal context
+(setf *log-ring* (make-log-ring :capacity 256))
+(let ((sup (make-supervisor :tick-seconds 0.05 :reap-orphans-p nil)))
+  (unwind-protect
+       (progn
+         (install-pid1-signal-handlers :pid (sb-posix:getpid))
+         (let ((wfd (signal-wakeup-fd))
+               (logs-before (cl-init::log-ring-count *log-ring*)))
+           (check "install-pid1-signal-handlers initializes non-blocking signal wakeup self-pipe"
+                  (and (integerp wfd)
+                       (>= wfd 0)
+                       (= (poll-fds (list wfd) 0) 0)))
+           ;; Deliver a real SIGUSR1 to self
+           (sb-posix:kill (sb-posix:getpid) sb-posix:sigusr1)
+           (check "signal handler latches action + nudges self-pipe WITHOUT logging or mutating supervisor"
+                  (and (eq cl-init::*pending-signal-action* :halt)
+                       (null (supervisor-shutdown-action sup))
+                       (= (cl-init::log-ring-count *log-ring*) logs-before)
+                       (= (poll-fds (list wfd) 100) 1)))
+           ;; Drain safely on the main loop via supervisor-step
+           (supervisor-step sup)
+           (let ((latest (car (last (recent-logs :limit 5 :subsystem :init)))))
+             (check "supervisor-step drains signal flag + self-pipe and logs safely on the main loop"
+                    (and (eq (supervisor-shutdown-action sup) :halt)
+                         (null cl-init::*pending-signal-action*)
+                         (= (poll-fds (list wfd) 0) 0)
+                         (> (cl-init::log-ring-count *log-ring*) logs-before)
+                         latest
+                         (search "SIGUSR1" (log-record-message latest)))))))
+    ;; Restore default handlers for the test process
+    (dolist (sig (list sb-posix:sigterm sb-posix:sigint sb-posix:sigusr1 sb-posix:sigusr2))
+      (ignore-errors (sb-sys:enable-interrupt sig :default)))))
+
 (format t "~&Results: ~D passed, ~D failed.~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))
