@@ -142,7 +142,7 @@ Returns (VALUES status bytes-written errno) where STATUS is :OK, :WOULD-BLOCK, o
       (let ((ptr (sb-alien:sap-alien (sb-sys:sap+ (sb-sys:vector-sap octets) start)
                                      (* sb-alien:unsigned-char))))
         (dotimes (_ 4 (values :would-block 0 sb-posix:eintr))
-          (declare (ignore _))
+          (declare (ignorable _))
           (let ((n (%c-send fd ptr len (logior +msg-nosignal+ +msg-dontwait+))))
             (cond
               ((> n 0)
@@ -169,7 +169,7 @@ Returns (VALUES status bytes-written errno) where STATUS is :OK, :WOULD-BLOCK, o
       (let ((ptr (sb-alien:sap-alien (sb-sys:sap+ (sb-sys:vector-sap octets) start)
                                      (* sb-alien:unsigned-char))))
         (dotimes (_ 4 (values :would-block 0 sb-posix:eintr))
-          (declare (ignore _))
+          (declare (ignorable _))
           (let ((n (%c-raw-write fd ptr len)))
             (cond
               ((> n 0)
