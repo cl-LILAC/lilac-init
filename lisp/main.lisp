@@ -32,11 +32,20 @@ Returns T if a valid notify fd was signaled, NIL otherwise."
                       :data (list :notify-fd fd)))
         wrote))))
 
-(defun %open-console-stream ()
-  "Open /dev/console for PID 1 log mirroring, falling back to *STANDARD-OUTPUT*."
-  (or (ignore-errors
-        (open "/dev/console" :direction :output :if-exists :append :if-does-not-exist nil))
-      *standard-output*))
+(defun %open-console-stream (&optional (path "/dev/console"))
+  "Open PATH (default /dev/console) for PID 1 log mirroring.
+When PATH is \"none\" or \"/dev/null\", returns NIL so console mirroring is disabled
+while structured logs still stream to lilac-logd and the in-memory ring."
+  (cond
+    ((or (null path) (string= path "") (string-equal path "none") (string= path "/dev/null"))
+     nil)
+    (t
+     (or (ignore-errors
+           (open path :direction :output :if-exists :append :if-does-not-exist nil))
+         (unless (string= path "/dev/console")
+           (ignore-errors
+             (open "/dev/console" :direction :output :if-exists :append :if-does-not-exist nil)))
+         *standard-output*))))
 
 (defun %detect-default-control-dev (cmdline)
   "Resolve serial control device from kernel cmdline or auto-detect virtio-serial port."
@@ -79,6 +88,7 @@ Returns T if a valid notify fd was signaled, NIL otherwise."
       (mount-fstab))
     ;; 2. Re-read /proc/cmdline now that /proc is guaranteed mounted
     (let* ((cmdline (read-kernel-cmdline))
+           (log-dev (cmdline-value cmdline "lilac.log_dev"))
            (hostname (or (cmdline-value cmdline "lilac.hostname")
                          (read-etc-hostname)
                          "lilac"))
@@ -92,6 +102,15 @@ Returns T if a valid notify fd was signaled, NIL otherwise."
            (ctrl-dev (or control-dev
                          (%detect-default-control-dev cmdline)))
            (sock-path (or socket-path *default-control-socket-path*)))
+      (when log-dev
+        (let ((old *console-log-stream*)
+              (new (%open-console-stream log-dev)))
+          (setf *console-log-stream* new)
+          (when (and old (not (eq old new)) (not (eq old *standard-output*)))
+            (ignore-errors (close old)))
+          (record-log :info :init
+                      (format nil "Switched PID 1 console log target to ~A" log-dev)
+                      :data (list :log-dev log-dev))))
       (when gen-root
         (setf *generations-root* gen-root))
       ;; 3. Basic host setup & signal handlers

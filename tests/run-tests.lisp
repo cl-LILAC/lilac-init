@@ -1928,5 +1928,24 @@
                (and (getf resp :ok)
                     (eq (supervisor-shutdown-action sup) :stop)))))))
 
+;;; ---------------------------------------------------------------------------
+;;; Test: PID 1 console log routing (%open-console-stream for lilac.log_dev)
+;;; ---------------------------------------------------------------------------
+(let ((tmp-log (format nil "/tmp/cl-init-log-dev-~D.log" (sb-posix:getpid))))
+  (unwind-protect
+       (progn
+         (with-open-file (out tmp-log :direction :output :if-exists :supersede)
+           (write-string "" out))
+         (check "%open-console-stream returns NIL for \"none\" and \"/dev/null\""
+                (and (null (cl-init::%open-console-stream "none"))
+                     (null (cl-init::%open-console-stream "/dev/null"))))
+         (let ((s (cl-init::%open-console-stream tmp-log)))
+           (unwind-protect
+                (check "%open-console-stream opens explicit lilac.log_dev path"
+                       (and (streamp s) (not (eq s *standard-output*))))
+             (when (and (streamp s) (not (eq s *standard-output*)))
+               (ignore-errors (close s))))))
+    (ignore-errors (delete-file tmp-log))))
+
 (format t "~&Results: ~D passed, ~D failed.~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))
