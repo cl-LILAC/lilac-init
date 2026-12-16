@@ -1947,5 +1947,29 @@
                (ignore-errors (close s))))))
     (ignore-errors (delete-file tmp-log))))
 
+;;; ---------------------------------------------------------------------------
+;;; Test: PID 1 zero-allocation idle loop gate (reap-orphans + poll-fds + supervisor-step)
+;;; ---------------------------------------------------------------------------
+(let* ((sock-path (format nil "/tmp/cl-init-zero-alloc-~D.sock" (sb-posix:getpid)))
+       (srv (start-control-server sock-path))
+       (sup (make-supervisor :socket-server srv :reap-orphans-p t))
+       (fds (cl-init::%supervisor-poll-fds sup)))
+  (unwind-protect
+       (progn
+         ;; Warm up caches / lazy buffers
+         (dotimes (_ 8)
+           (supervisor-step sup)
+           (poll-fds fds 0))
+         (sb-ext:gc :full t)
+         (let ((b0 (sb-ext:get-bytes-consed)))
+           (dotimes (_ 200)
+             (supervisor-step sup)
+             (poll-fds fds 0))
+           (let ((delta (- (sb-ext:get-bytes-consed) b0)))
+             (check (format nil "200 idle supervisor-step + poll-fds ticks allocate 0 bytes (got ~D B)" delta)
+                    (zerop delta)))))
+    (stop-control-server srv)
+    (ignore-errors (delete-file sock-path))))
+
 (format t "~&Results: ~D passed, ~D failed.~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))

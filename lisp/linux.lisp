@@ -50,12 +50,6 @@
 (defconstant +iff-up+       1)
 
 ;;; Foreign C definitions (resolved against standard libc.so.6)
-(sb-alien:define-alien-type pollfd
-    (sb-alien:struct pollfd
-      (fd      sb-alien:int)
-      (events  sb-alien:short)
-      (revents sb-alien:short)))
-
 (sb-alien:define-alien-routine ("mount" %c-mount) sb-alien:int
   (source     sb-alien:c-string)
   (target     sb-alien:c-string)
@@ -79,11 +73,11 @@
 (sb-alien:define-alien-routine ("waitid" %c-waitid) sb-alien:int
   (idtype  sb-alien:int)
   (id      sb-alien:unsigned-int)
-  (infop   (* sb-alien:unsigned-char))
+  (infop   sb-sys:system-area-pointer)
   (options sb-alien:int))
 
 (sb-alien:define-alien-routine ("poll" %c-poll) sb-alien:int
-  (fds        (* pollfd))
+  (fds        sb-sys:system-area-pointer)
   (nfds       sb-alien:unsigned-long)
   (timeout-ms sb-alien:int))
 
@@ -341,6 +335,9 @@ mount(2) bitmask flags so filesystems like btrfs/vfat receive only fs-specific o
   (ensure-mount "tmpfs"    "/dev/shm"       "tmpfs"    (logior +ms-nosuid+ +ms-nodev+) "mode=1777")
   (ensure-mount "tmpfs"    "/run"           "tmpfs"    (logior +ms-nosuid+ +ms-nodev+) "mode=0755")
   (ensure-mount "cgroup2"  "/sys/fs/cgroup" "cgroup2"  (logior +ms-nosuid+ +ms-noexec+ +ms-nodev+))
+  (when (probe-file "/sys/firmware/efi/efivars")
+    (ensure-mount "efivarfs" "/sys/firmware/efi/efivars" "efivarfs"
+                  (logior +ms-nosuid+ +ms-noexec+ +ms-nodev+)))
   (setup-cgroup2-hierarchy)
   (when remount-rw
     (ensure-root-rw))
@@ -405,27 +402,45 @@ mount(2) bitmask flags so filesystems like btrfs/vfat receive only fs-specific o
       nil)))
 
 ;;; ---------------------------------------------------------------------------
-;;; Non-blocking poll(2) wait helper (stack-allocated for <=64 fds; thread-safe)
+;;; Non-blocking poll(2) wait helper (zero-alloc for <=64 fds; portable LE layout)
 ;;; ---------------------------------------------------------------------------
 
-(defun %fill-pollfd-array (arr fds write-fds)
-  "Populate alien pollfd array ARR with FDS (POLLIN, plus POLLOUT if in WRITE-FDS)
+(defconstant +pollfd-bytes+ 8
+  "Size of struct pollfd { int32 fd; int16 events; int16 revents; } on Linux.")
+
+(defvar *pollfd-scratch*
+  (make-array (* 64 +pollfd-bytes+) :element-type '(unsigned-byte 8) :initial-element 0)
+  "Reusable byte buffer holding up to 64 struct pollfd entries with zero allocation.")
+
+(defun %pack-pollfd (buf idx fd events)
+  "Write one little-endian struct pollfd { int32 fd; int16 events; int16 revents=0 } at slot IDX."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buf)
+           (type fixnum idx fd events))
+  (let ((off (the fixnum (* idx +pollfd-bytes+))))
+    (setf (aref buf off)               (logand fd #xff)
+          (aref buf (+ off 1))         (logand (ash fd -8) #xff)
+          (aref buf (+ off 2))         (logand (ash fd -16) #xff)
+          (aref buf (+ off 3))         (logand (ash fd -24) #xff)
+          (aref buf (+ off 4))         (logand events #xff)
+          (aref buf (+ off 5))         (logand (ash events -8) #xff)
+          (aref buf (+ off 6))         0
+          (aref buf (+ off 7))         0)))
+
+(defun %fill-pollfd-octets (buf fds write-fds)
+  "Populate byte buffer BUF with FDS (POLLIN, plus POLLOUT if in WRITE-FDS)
 and any additional WRITE-FDS (POLLOUT only). Returns total nfds populated."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buf))
   (let ((idx 0))
+    (declare (type fixnum idx))
     (dolist (fd fds)
-      (let ((slot (sb-alien:deref arr idx)))
-        (setf (sb-alien:slot slot 'fd) fd
-              (sb-alien:slot slot 'events) (if (and write-fds (member fd write-fds))
-                                               (logior +pollin+ +pollout+)
-                                               +pollin+)
-              (sb-alien:slot slot 'revents) 0))
+      (%pack-pollfd buf idx fd
+                    (if (and write-fds (member fd write-fds))
+                        (logior +pollin+ +pollout+)
+                        +pollin+))
       (incf idx))
     (dolist (wfd write-fds)
       (unless (member wfd fds)
-        (let ((slot (sb-alien:deref arr idx)))
-          (setf (sb-alien:slot slot 'fd) wfd
-                (sb-alien:slot slot 'events) +pollout+
-                (sb-alien:slot slot 'revents) 0))
+        (%pack-pollfd buf idx wfd +pollout+)
         (incf idx)))
     idx))
 
@@ -438,22 +453,19 @@ and any additional WRITE-FDS (POLLOUT only). Returns total nfds populated."
        (when (> timeout-ms 0)
          (sleep (/ timeout-ms 1000.0d0)))
        0)
-      ((<= upper 64)
-       (sb-alien:with-alien ((arr (sb-alien:array pollfd 64)))
-         (let* ((ptr (sb-alien:cast arr (* pollfd)))
-                (nfds (%fill-pollfd-array ptr fds write-fds))
-                (rc (%c-poll ptr nfds (max 0 (truncate timeout-ms)))))
-           (if (< rc 0) 0 rc))))
       (t
-       (let ((arr (sb-alien:make-alien pollfd upper)))
-         (unwind-protect
-              (let* ((nfds (%fill-pollfd-array arr fds write-fds))
-                     (rc (%c-poll arr nfds (max 0 (truncate timeout-ms)))))
-                (if (< rc 0) 0 rc))
-           (sb-alien:free-alien arr)))))))
+       (let ((buf (if (<= upper 64)
+                      *pollfd-scratch*
+                      (make-array (* upper +pollfd-bytes+)
+                                  :element-type '(unsigned-byte 8)
+                                  :initial-element 0))))
+         (let ((nfds (%fill-pollfd-octets buf fds write-fds)))
+           (sb-sys:with-pinned-objects (buf)
+             (let ((rc (%c-poll (sb-sys:vector-sap buf) nfds (max 0 (truncate timeout-ms)))))
+               (if (< rc 0) 0 rc)))))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; PID 1 Orphan Reaping (safe alongside SBCL's sb-ext:run-program)
+;;; PID 1 Orphan Reaping (safe alongside SBCL's sb-ext:run-program; zero-alloc)
 ;;; ---------------------------------------------------------------------------
 
 (defconstant +siginfo-pid-offset+
@@ -461,17 +473,22 @@ and any additional WRITE-FDS (POLLOUT only). Returns total nfds populated."
   #-64-bit 12
   "Byte offset of si_pid inside Linux glibc siginfo_t.")
 
-(defvar *waitid-siginfo-buf* nil)
+(defvar *waitid-siginfo-buf*
+  (make-array 128 :element-type '(unsigned-byte 8) :initial-element 0)
+  "Reusable 128-byte siginfo_t buffer for zero-allocation waitid(2) polling.")
 
 (defun %ensure-waitid-siginfo-buf ()
   (or *waitid-siginfo-buf*
-      (setf *waitid-siginfo-buf* (sb-alien:make-alien sb-alien:unsigned-char 128))))
+      (setf *waitid-siginfo-buf*
+            (make-array 128 :element-type '(unsigned-byte 8) :initial-element 0))))
 
 (defun %read-le-s32 (buf offset)
-  (let ((u (logior (sb-alien:deref buf offset)
-                   (ash (sb-alien:deref buf (+ offset 1)) 8)
-                   (ash (sb-alien:deref buf (+ offset 2)) 16)
-                   (ash (sb-alien:deref buf (+ offset 3)) 24))))
+  (declare (type (simple-array (unsigned-byte 8) (*)) buf)
+           (type fixnum offset))
+  (let ((u (logior (aref buf offset)
+                   (ash (aref buf (+ offset 1)) 8)
+                   (ash (aref buf (+ offset 2)) 16)
+                   (ash (aref buf (+ offset 3)) 24))))
     (if (>= u #x80000000) (- u #x100000000) u)))
 
 (defun %known-sbcl-child-pids ()
@@ -495,10 +512,12 @@ and any additional WRITE-FDS (POLLOUT only). Returns total nfds populated."
 Uses waitid(P_ALL, ..., WEXITED|WNOHANG|WNOWAIT) to peek first. Returns count of reaped orphans."
   (let ((reaped 0)
         (info (%ensure-waitid-siginfo-buf)))
+    (declare (type (simple-array (unsigned-byte 8) (*)) info))
     (dotimes (_ max-reap)
-      (dotimes (i 128) (setf (sb-alien:deref info i) 0))
-      (let ((rc (%c-waitid +p-all+ 0 info
-                           (logior +wexited+ +wnohang+ +wnowait+))))
+      (fill info 0)
+      (let ((rc (sb-sys:with-pinned-objects (info)
+                  (%c-waitid +p-all+ 0 (sb-sys:vector-sap info)
+                             (logior +wexited+ +wnohang+ +wnowait+)))))
         (when (/= rc 0)
           (return))
         (let ((pid (%read-le-s32 info +siginfo-pid-offset+)))
