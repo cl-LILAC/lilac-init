@@ -281,12 +281,20 @@ and restart any registered service bound to SLOT. Returns the updated generation
       (%generation-snapshot sym id desc state))))
 
 (defun confirm-generation-healthy (slot &key (reason :explicit-confirm)
+                                          (expected-trial nil expected-trial-p)
                                           (root *generations-root*) (supervisor *supervisor*))
   "Promote SLOT's active/trial generation to :KNOWN-GOOD and persist state."
   (multiple-value-bind (_d sym) (%slot-dir slot root)
     (declare (ignore _d))
     (let* ((state (read-slot-state sym :root root))
            (active (getf state :active)))
+      ;; An earlier service instance can outlive a slot transition. Only
+      ;; promote the trial that actually survived its grace period.
+      (when (and expected-trial-p
+                 (not (and (stringp expected-trial)
+                           (equal expected-trial active)
+                           (equal expected-trial (getf state :trial)))))
+        (return-from confirm-generation-healthy nil))
       (unless (stringp active)
         (error 'generation-error :slot sym :code :no-active-generation
                :message (format nil "Slot ~S has no active generation to confirm" sym)))
@@ -347,7 +355,8 @@ to known-good once max-trial-failures is reached. Returns T if an automatic roll
            (good (getf state :known-good)))
       (when (and (stringp trial)
                  (stringp active)
-                 (string= active trial))
+                 (string= active trial)
+                 (equal trial (service-active-generation svc)))
         (let* ((failures (1+ (or (getf state :trial-failures) 0)))
                (limit (or (getf state :max-trial-failures) +default-max-trial-failures+)))
           (setf (getf state :trial-failures) failures)

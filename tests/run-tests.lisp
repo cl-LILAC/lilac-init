@@ -689,6 +689,23 @@
     :autostart nil
     :description "Service supervised by per-slot generation watchdog")
 
+  ;; Simulate an old process exiting, or reaching its grace deadline, after
+  ;; another generation has been selected but before the old process is gone.
+  (let ((svc (find-service :gen-demo))
+        (initial (read-slot-state :demo)))
+    (setf (service-active-generation svc) "gen-1")
+    (activate-generation :demo "gen-2" :trial t :supervisor nil)
+    (let ((before (read-slot-state :demo)))
+      (cl-init::%record-trial-failure-and-maybe-rollback nil svc :exited)
+      (check "late exit cannot charge a different generation's trial"
+             (equal before (read-slot-state :demo)))
+      (confirm-generation-healthy :demo :supervisor nil
+                                  :expected-trial (service-active-generation svc))
+      (check "stale grace timer cannot confirm another generation's trial"
+             (equal before (read-slot-state :demo))))
+    (write-slot-state :demo initial)
+    (setf (service-active-generation svc) nil))
+
   (unwind-protect
        (progn
          (setf srv (start-control-server sock-path)

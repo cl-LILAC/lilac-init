@@ -811,6 +811,7 @@ dependents, detect exits, and run backoffs — iterating *SERVICES* directly wit
                     (ignore-errors
                       (confirm-generation-healthy (service-generation-slot svc)
                                                   :reason :grace-elapsed
+                                                  :expected-trial (service-active-generation svc)
                                                   :supervisor sup)))))))
          (:stopping
           (%drain-service-output sup svc)
