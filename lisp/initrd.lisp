@@ -1130,6 +1130,10 @@ instead of panicking the kernel."
         (unless root-dev
           (%initrd-recovery-shell cmdline
                                   (format nil "Root block device not found within ~,1Fs" timeout)))
+        ;; Restore before even the temporary generation-selection mount.
+        (handler-case (%initrd-resume cmdline root-dev)
+          (error (e)
+            (return-from boot-initrd (%initrd-recovery-shell cmdline (princ-to-string e)))))
         ;; 4. Probe filesystem type & mount /sysroot
         (let* ((probed-fs (or forced-fstype
                               (let ((head (ignore-errors (%read-file-octets root-dev 66048))))

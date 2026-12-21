@@ -68,3 +68,19 @@ Topics and events emitted:
 - `:log` — `:log-entry` (live structured `log-record` stream for external loggers like `lilac-logd`)
 - `:uevent` — `:kernel-uevent` (parsed `NETLINK_KOBJECT_UEVENT` hotplug frames)
 - `:generation` — `:generation-activated`, `:generation-promoted`, `:generation-rolled-back`
+
+## Early restore
+
+An optional kernel argument, `lilac.resume=PARTUUID=<GUID>`, selects one
+dedicated Linux swap partition on the same fixed GPT disk as root. Use
+a trusted disk and boot chain. Swap can contain sensitive data and the
+kernel may restore its contents as executable state. Keep other boot
+entries and operating systems off these filesystems while hibernated.
+
+The initrd checks the header and zero offset before the first root mount,
+including Btrfs generation selection. A failed restore enters recovery.
+A clean swap header permits activation and a per-boot `/run/lilac-resume`
+handoff to hostd. Omit the argument for ordinary boots. Do not mix it with
+kernel resume options. To abandon an image, invalidate it offline before
+booting without the argument. The root init and control socket never
+attempt restoration. Rebuild the initrd when updating this code.
