@@ -52,7 +52,7 @@ Error / Condition:
 | `:activate-generation` | `(:slot <sym> :id <str> :trial <bool> :grace-seconds <num\|nil> :max-trial-failures <int\|nil>)` | Activate target generation for `:slot` (as a trial by default) and restart any bound service. |
 | `:rollback-generation` | `(:slot <sym> :id <str\|nil>)` | Roll `:slot` back to `:known-good` (or explicit `:id`) and restart any bound service. |
 | `:confirm-generation-healthy` | `(:slot <sym>)` | Immediately promote `:slot`'s active/trial generation to `:known-good`. |
-| `:system-power` | `(:action :reboot \| :poweroff \| :halt \| :stop \| :suspend)` | Trigger controlled system power transition. |
+| `:system-power` | `(:action :reboot \| :poweroff \| :halt \| :stop)` | Request shutdown. Suspend and hibernate belong to lilac-hostd and return `:invalid-power-action` here. |
 
 ## Async Event Envelope (Subscribed Clients)
 
