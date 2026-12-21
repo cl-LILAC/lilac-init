@@ -164,7 +164,7 @@ REQUEST is a plist of (:id <int> :op <keyword> :args <plist>)."
                                                         :supervisor supervisor)))
           (:system-power
            (let ((action (or (getf args :action) :stop)))
-             (unless (member action '(:stop :reboot :poweroff :halt :suspend))
+             (unless (member action '(:stop :reboot :poweroff :halt))
                (return-from handle-control-request
                  (%err-response id :invalid-power-action
                                 (format nil "Unsupported power action ~S" action))))

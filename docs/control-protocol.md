@@ -52,7 +52,7 @@ Error / Condition:
 | `:activate-generation` | `(:slot <sym> :id <str> :trial <bool> :grace-seconds <num\|nil> :max-trial-failures <int\|nil>)` | Activate target generation for `:slot` (as a trial by default) and restart any bound service. |
 | `:rollback-generation` | `(:slot <sym> :id <str\|nil>)` | Roll `:slot` back to `:known-good` (or explicit `:id`) and restart any bound service. |
 | `:confirm-generation-healthy` | `(:slot <sym>)` | Immediately promote `:slot`'s active/trial generation to `:known-good`. |
-| `:system-power` | `(:action :reboot \| :poweroff \| :halt \| :stop \| :suspend)` | Trigger controlled system power transition. |
+| `:system-power` | `(:action :reboot \| :poweroff \| :halt \| :stop)` | Request shutdown. Suspend and hibernate belong to lilac-hostd and return `:invalid-power-action` here. |
 
 ## Async Event Envelope (Subscribed Clients)
 
@@ -68,3 +68,19 @@ Topics and events emitted:
 - `:log` — `:log-entry` (live structured `log-record` stream for external loggers like `lilac-logd`)
 - `:uevent` — `:kernel-uevent` (parsed `NETLINK_KOBJECT_UEVENT` hotplug frames)
 - `:generation` — `:generation-activated`, `:generation-promoted`, `:generation-rolled-back`
+
+## Early restore
+
+An optional kernel argument, `lilac.resume=PARTUUID=<GUID>`, selects one
+dedicated Linux swap partition on the same fixed GPT disk as root. Use
+a trusted disk and boot chain. Swap can contain sensitive data and the
+kernel may restore its contents as executable state. Keep other boot
+entries and operating systems off these filesystems while hibernated.
+
+The initrd checks the header and zero offset before the first root mount,
+including Btrfs generation selection. A failed restore enters recovery.
+A clean swap header permits activation and a per-boot `/run/lilac-resume`
+handoff to hostd. Omit the argument for ordinary boots. Do not mix it with
+kernel resume options. To abandon an image, invalidate it offline before
+booting without the argument. The root init and control socket never
+attempt restoration. Rebuild the initrd when updating this code.

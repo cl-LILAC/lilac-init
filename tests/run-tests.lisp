@@ -32,6 +32,32 @@
       (sleep interval))))
 
 (format t "~&Running cl-init test suite (Milestone 0 + Slice 1)...~%")
+(let* ((spec "lilac.resume=PARTUUID=abcdef01-2345-6789-abcd-abcdef123456")
+       (dev "259:5")
+       (writes nil))
+  (flet ((parse (s) (cl-init::%resume-guid (parse-kernel-cmdline s)))
+         (attempt (sig offset)
+           (cl-init::%attempt-resume dev (sb-ext:string-to-octets sig) offset
+                                     (lambda (d) (push d writes)))))
+    (check "initrd resume is opt-in and strictly identifies a partition"
+           (and (null (parse "root=/dev/vda1"))
+                (equal (parse spec) "abcdef01-2345-6789-abcd-abcdef123456")
+                (loop for extra in (list spec "resume=/dev/sdb" "resume_offset=42"
+                                         "noresume" "nohibernate" "hibernate=no")
+                      always (handler-case (progn (parse (format nil "~A ~A" spec extra)) nil)
+                               (error () t)))
+                (handler-case (progn (parse "lilac.resume=/swapfile") nil) (error () t))))
+    (check "bad offset or header prevents kernel writes"
+           (and (handler-case (progn (attempt "SWAPSPACE2" "1") nil) (error () t))
+                (handler-case (progn (attempt "1234567890" "0") nil) (error () t))
+                (null writes)))
+    (check "cold swap is registered at offset zero"
+           (and (attempt "SWAPSPACE2" "0") (equal writes (list dev))))
+    (check "a returning image restore is a fatal boot error"
+           (and (handler-case (progn (attempt (format nil "S1SUSPEND~C" #\Nul) "0") nil)
+                  (error () t))
+                (equal writes (list dev dev))))))
+
 
 ;;; ===========================================================================
 ;;; Part A: Milestone 0 Unit Tests (pure in-memory)
@@ -1939,6 +1965,14 @@
                            (cons "in-process NIL credentials" nil)))
     (setf (supervisor-shutdown-action sup) nil)
     (let ((*current-peer-credentials* (cdr case-spec)))
+      (dolist (action '(:suspend :hibernate))
+        (let ((resp (handle-control-request
+                     (list :id 29 :op :system-power :args (list :action action))
+                     :supervisor sup)))
+          (check (format nil "~A cannot latch shutdown via ~S" (car case-spec) action)
+                 (and (not (getf resp :ok))
+                      (eq (getf (getf resp :error) :type) :invalid-power-action)
+                      (null (supervisor-shutdown-action sup))))))
       (let ((resp (handle-control-request '(:id 30 :op :system-power :args (:action :stop))
                                           :supervisor sup)))
         (check (format nil "~A is allowed for mutating control ops" (car case-spec))

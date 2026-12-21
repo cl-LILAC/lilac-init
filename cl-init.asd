@@ -18,4 +18,5 @@
      (:file "protocol")
      (:file "socket")
      (:file "initrd")
+     (:file "resume")
      (:file "main")))))
