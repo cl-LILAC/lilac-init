@@ -325,12 +325,32 @@ mount(2) bitmask flags so filesystems like btrfs/vfat receive only fs-specific o
     (%c-sync)
     (zerop rc)))
 
+(defun ensure-dev-symlinks (&optional (dev-dir "/dev"))
+  "Idempotently ensure standard Linux /dev/{fd,stdin,stdout,stderr} symlinks exist.
+Required by bash process substitution (< <(...)) and container/CLI tools."
+  (let ((dir (string-right-trim "/" dev-dir)))
+    (dolist (pair '(("fd"     . "/proc/self/fd")
+                    ("stdin"  . "/proc/self/fd/0")
+                    ("stdout" . "/proc/self/fd/1")
+                    ("stderr" . "/proc/self/fd/2")))
+      (let ((link (format nil "~A/~A" dir (car pair))))
+        (unless (ignore-errors (sb-posix:lstat link))
+          (handler-case
+              (sb-posix:symlink (cdr pair) link)
+            (sb-posix:syscall-error (e)
+              (unless (eql (sb-posix:syscall-errno e) sb-posix:eexist)
+                (record-log :warn :init
+                            (format nil "Could not create ~A -> ~A: errno=~D"
+                                    link (cdr pair) (sb-posix:syscall-errno e))))))))))
+  t)
+
 (defun mount-early-filesystems (&key (remount-rw t))
   "Mount standard virtual filesystems required by PID 1 and supervised services."
   ;; Mount /proc first so mountpoint-entry works for subsequent mounts
   (ensure-mount "proc"     "/proc"          "proc"     (logior +ms-nosuid+ +ms-noexec+ +ms-nodev+))
   (ensure-mount "sysfs"    "/sys"           "sysfs"    (logior +ms-nosuid+ +ms-noexec+ +ms-nodev+))
   (ensure-mount "devtmpfs" "/dev"           "devtmpfs" +ms-nosuid+ "mode=0755")
+  (ensure-dev-symlinks "/dev")
   (ensure-mount "devpts"   "/dev/pts"       "devpts"   (logior +ms-nosuid+ +ms-noexec+) "mode=0620,ptmxmode=0666")
   (ensure-mount "tmpfs"    "/dev/shm"       "tmpfs"    (logior +ms-nosuid+ +ms-nodev+) "mode=1777")
   (ensure-mount "tmpfs"    "/run"           "tmpfs"    (logior +ms-nosuid+ +ms-nodev+) "mode=0755")
@@ -551,7 +571,7 @@ Uses waitid(P_ALL, ..., WEXITED|WNOHANG|WNOWAIT) to peek first. Returns count of
 ;;; ---------------------------------------------------------------------------
 
 (defparameter *cgroup-root* "/sys/fs/cgroup/cl-init")
-(defparameter *desired-cgroup-controllers* '("memory" "pids" "cpu"))
+(defparameter *desired-cgroup-controllers* '("memory" "pids" "cpu" "io" "cpuset"))
 
 (defun cgroup2-available-p ()
   "Return T if cgroup v2 unified hierarchy is mounted at /sys/fs/cgroup."
