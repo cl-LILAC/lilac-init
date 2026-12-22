@@ -2022,5 +2022,26 @@
     (stop-control-server srv)
     (ignore-errors (delete-file sock-path))))
 
+;;; ---------------------------------------------------------------------------
+;;; Test: cgroup2 desired controller delegation list & /dev/fd symlinks
+;;; ---------------------------------------------------------------------------
+(check "*desired-cgroup-controllers* includes memory, pids, cpu, io, and cpuset"
+       (every (lambda (c) (member c cl-init::*desired-cgroup-controllers* :test #'string=))
+              '("memory" "pids" "cpu" "io" "cpuset")))
+
+(let ((tmp-dev (format nil "/tmp/cl-init-dev-symlinks-~D" (sb-posix:getpid))))
+  (unwind-protect
+       (progn
+         (sb-posix:mkdir tmp-dev #o755)
+         (cl-init::ensure-dev-symlinks tmp-dev)
+         (cl-init::ensure-dev-symlinks tmp-dev) ; idempotent
+         (check "ensure-dev-symlinks creates /dev/{fd,stdin,stdout,stderr} idempotently"
+                (and (string= (sb-posix:readlink (format nil "~A/fd" tmp-dev)) "/proc/self/fd")
+                     (string= (sb-posix:readlink (format nil "~A/stdin" tmp-dev)) "/proc/self/fd/0")
+                     (string= (sb-posix:readlink (format nil "~A/stdout" tmp-dev)) "/proc/self/fd/1")
+                     (string= (sb-posix:readlink (format nil "~A/stderr" tmp-dev)) "/proc/self/fd/2"))))
+    (ignore-errors
+      (sb-ext:run-program "/bin/rm" (list "-rf" tmp-dev) :wait t))))
+
 (format t "~&Results: ~D passed, ~D failed.~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))
